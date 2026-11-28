@@ -4,6 +4,12 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.44] — 2026-11-28
+
+### Fixed
+
+- **The exit DNS line disappears when the chain is practically loaded.** The panel percentage is rounded down, so a resolver that was one block behind read 99% and the "Exit DNS is loading the chain" line stayed on the exit card forever; a download at 99% is no longer treated as loading.
+
 ## [1.5.43] — 2026-11-28
 
 ### Added
