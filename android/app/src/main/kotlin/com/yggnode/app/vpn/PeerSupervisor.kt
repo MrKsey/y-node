@@ -453,11 +453,19 @@ class PeerSupervisor(
      */
     private fun restoreLinks(peers: List<PeerEntry>): Boolean {
         var restored = 0
+        val now = android.os.SystemClock.elapsedRealtime()
         synchronized(lock) {
             for (peer in peers) {
                 // The list may have moved while the node was being read: a peer
                 // dropped for the screen must not come back here.
                 if (active.none { it.uri == peer.uri }) continue
+                // The snapshot this call works from was read before the peer
+                // was dialled: a wake restores its peers in the same tick. The
+                // node then answers "already configured" and the warning would
+                // blame a link that is fine. The next tick sees it and this
+                // call is not needed at all.
+                val born = addedAt[peer.uri] ?: 0L
+                if (born != 0L && now - born < RESTORE_FRESH_MS) continue
                 try {
                     node.addPeer(peer.uri)
                     restored++
@@ -1048,5 +1056,9 @@ class PeerSupervisor(
 
         /** How often a restore the node refused is retried on the health tick. */
         private const val RESTORE_RETRY_MS = 5_000L
+
+        /** A peer dialled this recently is still handshaking, so a snapshot
+         *  taken before the add must not be read as "the node lost it". */
+        private const val RESTORE_FRESH_MS = 5_000L
     }
 }

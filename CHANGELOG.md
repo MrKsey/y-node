@@ -4,6 +4,12 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.46] — 2026-11-29
+
+### Fixed
+
+- **A peer that is still dialling is no longer reported as refused.** On the wake path a peer was restored and then asked for again before its link had finished the handshake, and the node answered "peer is already configured"; the log now leaves a link that was dialled a moment ago alone, so a working peer stops looking like a failed restore.
+
 ## [1.5.45] — 2026-11-29
 
 ### Fixed
