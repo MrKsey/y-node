@@ -4,6 +4,12 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.47] — 2026-11-29
+
+### Added
+
+- **A link that dies says what the phone was doing.** The drop line carried only the socket error, which cannot tell a sleeping radio from a peer that closed the connection; every drop now adds one line with the screen state and how long it has been off, the network and whether Android still validates it, Doze and power save, the age of the session, and every link with its uptime and byte counters.
+
 ## [1.5.46] — 2026-11-29
 
 ### Fixed

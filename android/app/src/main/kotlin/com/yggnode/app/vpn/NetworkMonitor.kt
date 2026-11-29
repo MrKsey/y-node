@@ -112,6 +112,31 @@ class NetworkMonitor(
     /** True when at least one underlying network is currently available. */
     fun hasNetwork(): Boolean = synchronized(known) { known.isNotEmpty() }
 
+    /**
+     * One line for a log: which networks are up and whether they carry traffic.
+     * A link that dies while the network still reports "connected" but has lost
+     * validation points at the uplink, not at the peer.
+     */
+    fun describeActive(): String {
+        val networks = synchronized(known) { known.toList() }
+        if (networks.isEmpty()) return "no network"
+        return networks.joinToString(", ") { network ->
+            val caps = try {
+                manager?.getNetworkCapabilities(network)
+            } catch (_: Exception) {
+                null
+            } ?: return@joinToString "network"
+            val transport = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                else -> "network"
+            }
+            val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            "$transport ${if (validated) "validated" else "not validated"}"
+        }
+    }
+
     private companion object {
         const val PRIME_DELAY_MS = 1_000L
     }

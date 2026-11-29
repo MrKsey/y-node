@@ -102,6 +102,10 @@ class YggVpnService : VpnService() {
         private const val EXIT_LINK_RESTART_MS = 60_000L
         private const val EXIT_LINK_RESTART_MAX_MS = 300_000L
 
+        /** How close together the drop contexts of one burst may be. A
+         *  screen-off drop closes every public link at once. */
+        private const val DROP_DETAILS_GAP_MS = 1_000L
+
         /** Wait between the steps of the exit recovery ladder. Each step is
          *  followed by one fresh health poll: a link that was just dialled has
          *  to be given a moment to handshake before the next step is blamed. */
@@ -445,6 +449,19 @@ class YggVpnService : VpnService() {
     private val goLogger = object : yggnode.Logger {
         override fun log(level: String, message: String) {
             ConnectionLog.append("YGG/${level.uppercase(Locale.US)}", message)
+            // A link that dies is the one moment worth a context line: the
+            // error alone cannot tell a sleeping radio from a peer that closed
+            // the socket. Only the core's own report is used, so a link that
+            // reports both its disconnect and its error does not log twice.
+            if (message.startsWith("Disconnected outbound")) {
+                // A screen-off drop closes every public link at once: one line
+                // of context is enough for the whole burst.
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastDropDetailsAt > DROP_DETAILS_GAP_MS) {
+                    lastDropDetailsAt = now
+                    ConnectionLog.append("INFO", "link drop: ${linkDropDetails()}")
+                }
+            }
         }
     }
 
@@ -551,6 +568,17 @@ class YggVpnService : VpnService() {
 
     @Volatile
     private var lastEstablishedAt = 0L
+
+    /** The last peer snapshot the supervisor published. A link that dies is
+     *  described from it: the core removes the dead link before anyone can ask
+     *  again, so the uptime and the counters of a moment ago are the only
+     *  evidence of whether it ever carried anything. */
+    @Volatile
+    private var lastPeersJson = ""
+
+    /** When the drop context was last written, elapsed-realtime millis. */
+    @Volatile
+    private var lastDropDetailsAt = 0L
 
     /** True while a background pool refill is running on the worker. */
     @Volatile
@@ -1031,6 +1059,9 @@ class YggVpnService : VpnService() {
     private fun startDataPath() {
         val fd = descriptor ?: return
         val mtu = settings.mtu
+        // A drop in the first moments of a new tunnel must not describe the
+        // links of the session that just ended.
+        lastPeersJson = ""
         bridge = TunBridge(
             node = node,
             input = FileInputStream(fd.fileDescriptor),
@@ -1059,6 +1090,7 @@ class YggVpnService : VpnService() {
                 VpnState.update { it.copy(peersTotal = updated.size) }
             },
             onStats = { up, total, latency, peersJson ->
+                lastPeersJson = peersJson
                 VpnState.update {
                     it.copy(
                         peersUp = up,
@@ -2560,6 +2592,62 @@ class YggVpnService : VpnService() {
             node.internalStats().orEmpty()
         } catch (t: Throwable) {
             "stack: unavailable (${t.message})"
+        }
+    }
+
+    /**
+     * What the phone was doing when a link died, in one line.
+     *
+     * The error alone cannot tell a sleeping radio from a peer that closed the
+     * socket. A drop with the screen off, a validated network and no Doze points
+     * at the peer or the server; the same drop with Doze on points at the system
+     * freezing the process. The uptime and the counters come from the last
+     * snapshot: a link that died three seconds after it was dialled never
+     * carried anything, while one that moved megabytes died under traffic.
+     */
+    private fun linkDropDetails(): String {
+        val power = getSystemService(PowerManager::class.java)
+        val screen = if (screenInteractive) {
+            "screen on"
+        } else {
+            val offAt = screenOffAt
+            if (offAt > 0L) {
+                "screen off for ${(SystemClock.elapsedRealtime() - offAt) / 1000}s"
+            } else {
+                "screen off"
+            }
+        }
+        val doze = if (power?.isDeviceIdleMode == true) "doze" else "no doze"
+        val save = if (power?.isPowerSaveMode == true) "power save on" else "power save off"
+        val network = networkMonitor?.describeActive() ?: "network unknown"
+        val session = if (lastEstablishedAt > 0L) {
+            "session ${(SystemClock.elapsedRealtime() - lastEstablishedAt) / 1000}s"
+        } else {
+            "session down"
+        }
+        return "$screen, $network, $doze, $save, $session; links: ${linkList()}"
+    }
+
+    /** Every configured link with its uptime and counters, for a drop line. */
+    private fun linkList(): String {
+        val raw = lastPeersJson
+        if (raw.isBlank()) return "none"
+        return try {
+            val arr = JSONArray(raw)
+            val parts = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val peer = arr.optJSONObject(i) ?: continue
+                val uri = peer.optString("uri")
+                if (uri.isBlank()) continue
+                val state = if (peer.optBoolean("up")) "up" else "down"
+                val uptime = peer.optDouble("uptimeSeconds", 0.0).toLong()
+                val rx = formatBytes(peer.optLong("rxBytes"))
+                val tx = formatBytes(peer.optLong("txBytes"))
+                parts.add("$uri $state ${uptime}s rx $rx tx $tx")
+            }
+            if (parts.isEmpty()) "none" else parts.joinToString(", ")
+        } catch (_: Exception) {
+            "unreadable"
         }
     }
 
