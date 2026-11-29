@@ -29,6 +29,12 @@ class NetworkMonitor(
     private val handler = Handler(Looper.getMainLooper())
     private val known = mutableSetOf<Network>()
 
+    /** The last "this network reaches the internet" answer per network. A
+     *  network can stay up while its uplink dies, and every link bound to it is
+     *  then dead without a single socket error. The callback below is the only
+     *  place that reports the difference. */
+    private val validated = mutableMapOf<Network, Boolean>()
+
     @Volatile
     private var primed = false
 
@@ -40,7 +46,23 @@ class NetworkMonitor(
 
         override fun onLost(network: Network) {
             val removed = synchronized(known) { known.remove(network) }
+            synchronized(validated) { validated.remove(network) }
             if (removed) notify("lost ${describe(network)}")
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (synchronized(known) { network !in known }) return
+            val reachesInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val previous = synchronized(validated) { validated.put(network, reachesInternet) }
+            // The first answer is the baseline: only a change is worth a wake.
+            if (previous == null || previous == reachesInternet) return
+            notify(
+                if (reachesInternet) {
+                    "internet is back on ${describe(network)}"
+                } else {
+                    "no internet on ${describe(network)}"
+                },
+            )
         }
     }
 
@@ -84,6 +106,7 @@ class NetworkMonitor(
         } catch (_: Exception) {
         }
         synchronized(known) { known.clear() }
+        synchronized(validated) { validated.clear() }
     }
 
     /** True when at least one underlying network is currently available. */

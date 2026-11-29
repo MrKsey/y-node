@@ -884,6 +884,13 @@ class AppState extends ChangeNotifier {
       // enough to pick up the fresh peer list.
       await Native.refreshPeers();
       await _pollState();
+      // The tunnel may have been through a sleep. A peer list that looked alive
+      // while the overlay was dead left the resolvers marked red, and that
+      // verdict would outlive the recovery for as long as the tunnel stays up.
+      // One fresh check costs a round trip per resolver and runs only when the
+      // window comes back.
+      _dnsVerified = false;
+      _dnsReadySince = DateTime.now();
     }
     // The window is on screen again: a DNS check that was skipped while it was
     // hidden can run now.
@@ -1233,6 +1240,12 @@ class AppState extends ChangeNotifier {
   Future<bool> refreshPeers() async {
     final ok = await Native.refreshPeers();
     await _pollState();
+    // The button may have just recreated the links, so a resolver that was
+    // marked red before that says nothing about the tunnel now. One fresh check
+    // makes the list agree with the recovered overlay.
+    _dnsVerified = false;
+    _dnsReadySince = DateTime.now();
+    _maybeScheduleDnsCheck();
     return ok;
   }
 

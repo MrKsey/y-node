@@ -159,6 +159,10 @@ type startConfig struct {
 	PrivateKey string   `json:"privateKey"`
 	Peers      []string `json:"peers"`
 	MTU        int      `json:"mtu"`
+	// DataDir is the app's private directory. The handshake clock keeps its
+	// last issued value there, so a clock that moves backwards cannot make the
+	// node invisible to its peers after a restart.
+	DataDir string `json:"dataDir"`
 }
 
 // GenerateKey creates a fresh identity and returns it as JSON:
@@ -249,6 +253,11 @@ func (n *Node) Start(cfgJSON string) error {
 	if mtu < 1280 {
 		mtu = 1280
 	}
+
+	// The handshake sequence must never move backwards: a phone whose clock was
+	// set by hand or corrected by the network would otherwise be ignored by
+	// every peer for as long as it takes real time to catch up.
+	newHandshakeClock(sc.DataDir).install()
 
 	nc := config.GenerateConfig()
 	nc.PrivateKey = config.KeyBytes(priv)

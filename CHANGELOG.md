@@ -4,6 +4,15 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.45] — 2026-11-29
+
+### Fixed
+
+- **The Yggdrasil network survives a long screen-off.** A tunnel that slept for hours could come back with every link looking alive while the sockets behind them were dead, so neither the exit nor a resolver on a Yggdrasil address answered until the tunnel was restarted; waking up now recreates the links instead of trusting their last latency, and the exit and the Yggdrasil resolvers are checked right away, with the links rebuilt at once when they stay silent.
+- **"Check now" rebuilds the links when the overlay is down.** The button used to only re-read the peer list, so it reported a healthy tunnel while nothing inside Yggdrasil answered; it now probes the exit and the Yggdrasil resolvers and recreates the links when the probe fails.
+- **A network that lost validation no longer counts as working.** Android can keep a Wi-Fi or mobile network reported as connected while it carries nothing, and the tunnel now follows `NET_CAPABILITY_VALIDATED`: such a network is not treated as usable, and regaining validation triggers the overlay probe.
+- **A clock that jumped back no longer breaks the handshake.** The handshake sequence came from the wall clock, so after a backwards jump peers ignored every new session until real time caught up; the sequence is now monotonic and stored on disk.
+
 ## [1.5.44] — 2026-11-28
 
 ### Fixed

@@ -111,6 +111,16 @@ class YggVpnService : VpnService() {
          *  second lets the old sockets close and the radio settle. */
         private const val REBUILD_DELAY_MS = 1_000L
 
+        /** How long one overlay check may take. The check is a single request
+         *  that has to leave the phone and come back through Yggdrasil, so a
+         *  dead overlay costs this much and no more. */
+        private const val OVERLAY_PROBE_MS = 2_500L
+
+        /** How long a freshly dialled link needs before the overlay check means
+         *  anything: the handshake is a few round trips on a radio that may
+         *  itself be waking up. */
+        private const val OVERLAY_PROBE_SETTLE_MS = 1_500L
+
         /** Minimum gap between two rebuilds that were caused by a silent core.
          *  A stalled core is rare, but a rebuild loop would hide a real network
          *  problem and drain the battery. */
@@ -187,10 +197,12 @@ class YggVpnService : VpnService() {
 
         /** Re-reads the peer state and waits for the supervisor to finish the
          *  tick, so the UI can show the fresh list instead of a toast that
-         *  arrives before anything was read. */
+         *  arrives before anything was read. The overlay is checked first: a
+         *  list of links that only look alive is exactly the state the button
+         *  is meant to fix. */
         fun refreshPeersBlocking(timeoutMs: Int): Boolean {
-            val supervisor = instance?.supervisor ?: return false
-            return supervisor.requestCheckAndWait(timeoutMs.toLong())
+            val service = instance ?: return false
+            return service.refreshPeersOnDemand(timeoutMs.toLong())
         }
 
         /**
@@ -280,12 +292,16 @@ class YggVpnService : VpnService() {
             }
         }
 
-        /** Asks every exit profile's status API whether this node is allowed. */
+        /** Asks every exit profile's status API whether this node is allowed.
+         *  A profile that does not answer gets the same link restart a wake
+         *  does, so the button fixes the tunnel instead of only reporting it. */
         fun checkExitProfiles(timeoutMs: Int): String {
             val service = instance
                 ?: return """{"error":"the tunnel is not running"}"""
             return try {
-                service.node.checkExitProfiles(timeoutMs.toLong())
+                val raw = service.node.checkExitProfiles(timeoutMs.toLong())
+                service.healExitOnDemand(raw)
+                raw
             } catch (t: Throwable) {
                 ConnectionLog.append("WARN", "exit check failed: ${t.message}")
                 """{"error":"${t.message}"}"""
@@ -871,6 +887,12 @@ class YggVpnService : VpnService() {
                 append('{')
                 append("\"privateKey\":\"").append(identity.privateKey).append("\",")
                 append("\"mtu\":").append(settings.mtu).append(',')
+                // The handshake clock keeps its last value here, so a clock
+                // that moves backwards cannot make the node invisible to its
+                // peers after the process is restarted.
+                append("\"dataDir\":\"")
+                    .append(filesDir.absolutePath.replace("\\", "\\\\").replace("\"", "\\\""))
+                    .append("\",")
                 append("\"peers\":[")
                 peers.forEachIndexed { index, peer ->
                     if (index > 0) append(',')
@@ -1411,6 +1433,24 @@ class YggVpnService : VpnService() {
                             handleConnect()
                         } else {
                             VpnState.setStatus(VpnState.STATUS_CONNECTED)
+                            // A network can stay up while its uplink dies. The
+                            // links then keep their sockets and report "up"
+                            // while nothing gets through, so one request decides
+                            // whether the overlay really works. This runs on a
+                            // network change only, never on a timer.
+                            if (!probeOverlay()) {
+                                ConnectionLog.append(
+                                    "WARN",
+                                    "the overlay does not answer after the network change, " +
+                                        "recreating every link",
+                                )
+                                supervisor?.let { sup ->
+                                    sup.restartLinks(
+                                        sup.currentPeers(),
+                                        "the network change broke the overlay",
+                                    )
+                                }
+                            }
                         }
                     }
                 }, 20_000L)
@@ -1537,31 +1577,198 @@ class YggVpnService : VpnService() {
      * keep-alive or read deadline on a TCP link, so it keeps writing into a
      * socket that carries nothing. Recreating the links is the only way back
      * without tearing the whole tunnel down.
+     *
+     * A link that still reports a measured latency is recreated too. That figure
+     * is the round trip of the last router exchange, and ironwood refreshes it
+     * once per four minutes and never clears it: after a sleep it says nothing
+     * about the socket. One handshake per wake is cheaper than a few minutes of
+     * an overlay that is up on paper and dead in practice.
      */
     private fun restartLinksAfterSleep(offAt: Long) {
         if (offAt <= 0L || !isActive || stopping) return
         val slept = SystemClock.elapsedRealtime() - offAt
         if (slept < SLEEP_RESTART_MS) return
         val reason = "screen was off for ${slept / 1000}s"
-        ConnectionLog.append("SERVICE", "$reason, restarting the peer links")
+        // The elapsed value next to the wall clock in the log separates a
+        // suspended timer from a clock that moved.
+        ConnectionLog.append(
+            "SERVICE",
+            "$reason, elapsed ${SystemClock.elapsedRealtime() / 1000}s, restarting the peer links",
+        )
         worker.execute {
             val sup = supervisor
             if (sup != null) {
-                // The links that survived the sleep are the ones that may hold
-                // a socket the network forgot. The peers dropped by the "exit
-                // node only" mode are not in this list: restoring them dials
-                // them afresh, and restarting a fresh link would only cancel
-                // it again.
+                // The peers dropped by the "exit node only" mode are restored
+                // first: a restore dials them afresh, and restarting a fresh
+                // link would only cancel it again.
                 val kept = sup.currentPeers()
                 sup.setExitOnly(false)
-                // A link that still answers the overlay was not damaged by the
-                // sleep. Dropping it would put the panel at "0/4" and cut a
-                // working route for the length of a fresh handshake, which is
-                // exactly what a wake used to do to the pinned exit link.
-                sup.restartLinks(kept, reason, skipHealthy = true)
+                sup.restartLinks(kept, reason)
             }
-            requestExitCheck()
+            healOverlay(reason)
         }
+    }
+
+    /**
+     * Checks that the overlay really carries a request and recreates the links
+     * when it does not.
+     *
+     * Nothing inside the core notices a dead link on its own: ironwood measures
+     * a peer once per four minutes and keeps the old figure, so a socket that
+     * died in the sleep looks healthy. A request that has to reach another node
+     * is the only honest signal, and it costs one packet burst per wake.
+     */
+    private fun healOverlay(reason: String): Boolean {
+        if (!isActive || stopping) return false
+        val sup = supervisor ?: return false
+        // A link that was just dialled needs a moment to finish the handshake.
+        sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
+        if (probeOverlay()) {
+            ConnectionLog.append("INFO", "the overlay answers after $reason")
+            return true
+        }
+        ConnectionLog.append("WARN", "the overlay does not answer after $reason, recreating every link")
+        ConnectionLog.append("WARN", peerSummary())
+        ConnectionLog.append("WARN", coreStats(""))
+        sup.restartLinks(sup.currentPeers(), "the overlay check failed")
+        sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
+        if (probeOverlay()) {
+            ConnectionLog.append("INFO", "the overlay answers again after the link restart")
+            return true
+        }
+        ConnectionLog.append(
+            "WARN",
+            "the overlay is still down after the link restart, rebuilding the tunnel",
+        )
+        rebuildTunnel("the overlay does not answer after $reason")
+        return false
+    }
+
+    /**
+     * One request that has to leave the phone and come back through Yggdrasil.
+     *
+     * With an exit configured its status API is used: it is the same request the
+     * health loop already makes, and an answer proves the whole path. Without
+     * one, a resolver on a Yggdrasil address is the same proof. The check runs
+     * only on a wake or on a button press, never on a timer.
+     */
+    private fun probeOverlay(timeoutMs: Long = OVERLAY_PROBE_MS): Boolean {
+        if (!isActive || stopping) return false
+        val current = prefs.settings()
+        if (current.exitActive()) {
+            val raw = try {
+                node.checkExitProfiles(timeoutMs)
+            } catch (t: Throwable) {
+                ConnectionLog.append("WARN", "overlay check failed: ${t.message}")
+                return false
+            }
+            return exitAnswered(raw)
+        }
+        // The configured resolvers are used when they point into the overlay.
+        // A check of the network itself must not depend on the DNS mode the
+        // user picked, so the built-in pair is the fallback.
+        val servers = current.dnsServers
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && isYggAddress(it) }
+            .ifEmpty { Settings.DEFAULT_DNS }
+            .take(1)
+        val raw = try {
+            node.checkDNS(JSONArray(servers).toString(), timeoutMs)
+        } catch (t: Throwable) {
+            ConnectionLog.append("WARN", "overlay check failed: ${t.message}")
+            return false
+        }
+        return dnsAnswered(raw)
+    }
+
+    /** True when at least one exit profile answered. A refusal still counts: it
+     *  proves the request reached the exit through the overlay. */
+    private fun exitAnswered(raw: String): Boolean {
+        if (raw.isBlank()) return false
+        return try {
+            val profiles = JSONObject(raw).optJSONArray("profiles") ?: return false
+            for (index in 0 until profiles.length()) {
+                val state = profiles.optJSONObject(index)?.optString("state").orEmpty()
+                if (state == "online" || state == "denied") return true
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** True when the address belongs to the Yggdrasil range (200::/7). */
+    private fun isYggAddress(value: String): Boolean {
+        val address = try {
+            java.net.InetAddress.getByName(value)
+        } catch (_: Exception) {
+            return false
+        }
+        val bytes = address.address
+        return bytes.size == 16 && (bytes[0] == 0x02.toByte() || bytes[0] == 0x03.toByte())
+    }
+
+    /** True when at least one resolver returned an address. */
+    private fun dnsAnswered(raw: String): Boolean {        if (raw.isBlank()) return false
+        return try {
+            val results = JSONArray(raw)
+            for (index in 0 until results.length()) {
+                if (results.optJSONObject(index)?.optBoolean("ok", false) == true) return true
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Sleeps on the worker without swallowing the interrupt that a stop sets. */
+    private fun sleepQuietly(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    /**
+     * The "Re-check now" path: one overlay check, a link restart when it fails,
+     * and the fresh peer list for the panel. The user who presses the button
+     * waits for a tunnel that carries traffic, not for a list that was re-read.
+     */
+    private fun refreshPeersOnDemand(timeoutMs: Long): Boolean {
+        val sup = supervisor ?: return false
+        if (!isActive || stopping) return false
+        val probeMs = timeoutMs.coerceIn(1_000L, 5_000L)
+        if (!probeOverlay(probeMs)) {
+            ConnectionLog.append(
+                "WARN",
+                "the overlay does not answer on demand, recreating every link",
+            )
+            ConnectionLog.append("WARN", coreStats(""))
+            sup.restartLinks(sup.currentPeers(), "the overlay check failed on demand")
+            sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
+            probeOverlay(probeMs)
+        }
+        return sup.requestCheckAndWait(probeMs)
+    }
+
+    /**
+     * The exit card's "Check now": a profile that did not answer gets the same
+     * link restart a wake does. The answer is returned as it came, so the panel
+     * shows the state of this moment; the caller re-reads it after the heal.
+     */
+    private fun healExitOnDemand(raw: String) {
+        if (exitAnswered(raw)) return
+        if (!isActive || stopping) return
+        val sup = supervisor ?: return
+        ConnectionLog.append(
+            "WARN",
+            "the exit does not answer on demand, recreating every link",
+        )
+        ConnectionLog.append("WARN", peerSummary())
+        ConnectionLog.append("WARN", coreStats(""))
+        sup.restartLinks(sup.currentPeers(), "the exit check failed on demand")
+        sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
     }
 
     /**

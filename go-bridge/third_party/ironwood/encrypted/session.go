@@ -471,12 +471,31 @@ type sessionInit struct {
 	seq     uint64 // timestamp or similar
 }
 
+// SessionSeq is the source of the value written into sessionInit.seq. The
+// protocol treats seq as a strictly increasing counter: handleInit and handleAck
+// drop a handshake whose seq is not greater than the stored one, and the stored
+// one comes from the previous handshake with that node. The reference
+// implementation fills seq with the Unix time, so a clock that moves backwards
+// makes every peer ignore this node until real time catches up again.
+//
+// A host that trusts its clock can leave this nil. A mobile host cannot: the
+// user sets the time by hand and network time can jump backwards after a long
+// sleep. The replacement must never return a smaller value than a previous call.
+var SessionSeq func() uint64
+
+func sessionSeq() uint64 {
+	if SessionSeq != nil {
+		return SessionSeq()
+	}
+	return uint64(time.Now().Unix())
+}
+
 func newSessionInit(current, next *boxPub, keySeq uint64) sessionInit {
 	var init sessionInit
 	init.current = *current
 	init.next = *next
 	init.keySeq = keySeq
-	init.seq = uint64(time.Now().Unix())
+	init.seq = sessionSeq()
 	return init
 }
 

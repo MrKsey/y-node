@@ -349,30 +349,24 @@ class PeerSupervisor(
      * configured" without dialling. The links are therefore dropped first, the
      * node is polled until it forgets them, and only then are they added back.
      *
-     * A wake restart passes [skipHealthy]: a link whose overlay session still
-     * answers was not damaged by the sleep, and dropping it would break a
-     * working route for the duration of a fresh handshake. Only a link that is
-     * down, or up with no measured latency (the core kept the socket while
-     * ironwood dropped the session), needs a new dial.
+     * Every link is recreated, including one that still reports a measured
+     * latency. That figure is the round trip of the last router exchange, not a
+     * sign of a live socket: ironwood measures it once per `routerRefresh` (four
+     * minutes) and never clears it, so after a long sleep a dead link carries
+     * the latency from before the sleep. A fresh handshake costs about a second
+     * and happens once per wake, while trusting the stale figure costs minutes
+     * of a blackholed overlay.
      */
-    fun restartLinks(peers: List<PeerEntry>, reason: String, skipHealthy: Boolean = false) {
+    fun restartLinks(peers: List<PeerEntry>, reason: String) {
         val now = android.os.SystemClock.elapsedRealtime()
-        val healthy = if (skipHealthy) liveHealthyKeys() else emptySet()
         // A link younger than the fresh window was dialled after the sleep, so
         // its socket is new: the peers of the "exit node only" mode are
         // restored right before this call and must not be cancelled again.
         val targets = peers.filter { peer ->
             val born = synchronized(lock) { addedAt[peer.uri] } ?: 0L
-            if (born != 0L && now - born < LINK_FRESH_MS) return@filter false
-            if (skipHealthy && (peer.uri in healthy || peerKey(peer.uri) in healthy)) {
-                return@filter false
-            }
-            true
+            born == 0L || now - born >= LINK_FRESH_MS
         }
-        if (targets.isEmpty()) {
-            if (skipHealthy) publishLiveStats()
-            return
-        }
+        if (targets.isEmpty()) return
         for (peer in targets) {
             try {
                 node.removePeer(peer.uri)
@@ -441,22 +435,6 @@ class PeerSupervisor(
         // this moment, otherwise the next tick is the hidden one and the panel
         // stays at "1/4" while every link is already back.
         if (restarted > 0) restartWarmUp()
-    }
-
-    /** Links the node reports as up with a live overlay session. */
-    private fun liveHealthyKeys(): Set<String> {
-        return try {
-            val healthy = HashSet<String>()
-            for (state in parse(node.peersJSON)) {
-                if (!state.up || state.latencyMs <= 0.0) continue
-                healthy.add(state.uri)
-                healthy.add(peerKey(state.uri))
-            }
-            healthy
-        } catch (t: Throwable) {
-            onLog("WARN", "could not read the live links: ${t.message}")
-            emptySet()
-        }
     }
 
     /** Both forms of every live URI: the one the node reports and its key. */
