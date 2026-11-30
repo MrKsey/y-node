@@ -4,6 +4,12 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.49] — 2026-11-30
+
+### Fixed
+
+- **A cached answer reaches the app that asked.** The entry kept the transaction id of the lookup that filled the cache, and Android drops a reply whose id does not match the question, so a name that was already in the cache looked unresolvable until the entry expired; the answer is now renumbered for every query.
+
 ## [1.5.48] — 2026-11-30
 
 ### Fixed

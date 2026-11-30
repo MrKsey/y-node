@@ -125,3 +125,22 @@ func TestPublicResolversDirectly(t *testing.T) {
 		}
 	}
 }
+
+// A cached answer must carry the id of the query that is being answered now.
+// Android matches a reply by the transaction id, so a reply with the id of the
+// first lookup is dropped, and the name looks unresolvable until the entry
+// expires.
+func TestDNSCacheKeepsTheQueryID(t *testing.T) {
+	router := &dnsRouter{cache: make(map[string]dnsCacheEntry)}
+	first := dnsQuery(0x1111, "forum.ygg", dnsTypeAAAA)
+	router.storeFor("forum.ygg|28", answerOK(first), time.Minute)
+
+	second := dnsQuery(0x2222, "forum.ygg", dnsTypeAAAA)
+	response := router.handle(second)
+	if len(response) < 12 {
+		t.Fatal("the cached answer was not returned")
+	}
+	if id := binary.BigEndian.Uint16(response[0:2]); id != 0x2222 {
+		t.Fatalf("cached answer carries id %x, want 2222", id)
+	}
+}

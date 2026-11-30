@@ -76,7 +76,7 @@ func (r *dnsRouter) handle(query []byte) []byte {
 	}
 	key := strings.ToLower(name) + "|" + strconv.Itoa(int(qtype))
 	if cached := r.lookup(key); cached != nil {
-		return cached
+		return withQueryID(cached, query)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -117,6 +117,19 @@ func (r *dnsRouter) handle(query []byte) []byte {
 
 // dnsRcodeNameError is the "no such name" answer of a resolver.
 const dnsRcodeNameError = 3
+
+// withQueryID makes a cached answer belong to the query being answered now.
+// Android matches a reply by the transaction id, so the id of the lookup that
+// filled the cache would make the entry useless: the reply is dropped and the
+// name looks unresolvable until the entry expires.
+func withQueryID(response, query []byte) []byte {
+	if len(response) < 2 || len(query) < 2 {
+		return response
+	}
+	answer := append([]byte(nil), response...)
+	copy(answer[0:2], query[0:2])
+	return answer
+}
 
 // dnsRcode returns the response code of a DNS message, or -1 when the message
 // is not a response at all.
