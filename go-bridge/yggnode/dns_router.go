@@ -171,7 +171,7 @@ func (r *dnsRouter) resolveYgg(ctx context.Context, query []byte) []byte {
 	defer cancel()
 	response := raceResolvers(stageCtx, cfg.YggDNS, query, r.queryInner, r.log, "ygg")
 	if !dnsUsable(response) && r.links != nil {
-		r.log.emit("warn", "dns: no in-network resolver answered, links: %s", r.links())
+		r.log.emit("warn", "dns: no in-network resolver answered %s, links: %s", dnsQuestionLabel(query), r.links())
 	}
 	return response
 }
@@ -214,10 +214,9 @@ func (r *dnsRouter) resolveOrdinary(ctx context.Context, query []byte) ([]byte, 
 		r.log.emit("warn", "dns: the exit resolver is unavailable, resolving directly")
 	}
 	// cfg.DNS holds the resolvers reached through the exit; the local ones are
-	// cfg.SystemDNS. A failed exit lookup must fall back to the local network,
-	// never to the exit's own list: those addresses belong to the relay, and
-	// asking 1.1.1.1 from this network both leaks the query and gets the answer
-	// of whatever resolver the provider runs on port 53.
+	// cfg.SystemDNS. A failed exit lookup falls back to the local network
+	// first: those are the servers the real network actually uses, and the
+	// answer of the exit's list may belong to another network.
 	directCtx, directCancel := context.WithTimeout(ctx, dnsStageTimeout)
 	response := raceResolvers(directCtx, cfg.SystemDNS, query, r.queryDirect, r.log, "direct")
 	directCancel()
@@ -227,21 +226,35 @@ func (r *dnsRouter) resolveOrdinary(ctx context.Context, query []byte) ([]byte, 
 	if len(response) > 0 {
 		errorAnswer = response
 	}
-	if len(cfg.SystemDNS) == 0 {
-		// No resolver of the real network is known: the exit list is the last
-		// resort, even though the answer may not match the path the traffic
-		// takes.
+	if publicResolversDirectly(exitPath, cfg.SystemDNS) && len(cfg.DNS) > 0 {
+		// The exit list is the only public resolver list a fresh install has,
+		// and the resolver of the provider may refuse a name that exists only
+		// as a Yggdrasil address: the forum of the network is published as an
+		// AAAA record, and a carrier resolver answers "no such name" for it.
+		// Without an exit those servers are ordinary public resolvers, so
+		// asking them directly is the same path the traffic takes.
 		directCtx, directCancel := context.WithTimeout(ctx, dnsStageTimeout)
-		response := raceResolvers(directCtx, cfg.DNS, query, r.queryDirect, r.log, "direct")
+		response := raceResolvers(directCtx, cfg.DNS, query, r.queryDirect, r.log, "public")
 		directCancel()
 		if dnsUsable(response) {
 			return response, false
 		}
-		if len(response) > 0 {
+		if len(response) > 0 && errorAnswer == nil {
 			errorAnswer = response
 		}
 	}
 	return errorAnswer, false
+}
+
+// publicResolversDirectly reports whether the exit's public resolver list may be
+// asked on the real network. With an exit in use those addresses belong to the
+// relay, and asking them here would leak the query and get the answer of
+// whatever resolver the provider runs; without one they are plain public
+// servers, and they are the only list that knows names the carrier resolver
+// rejects. The list is also the last resort when no resolver of the real network
+// is known at all.
+func publicResolversDirectly(exitPath bool, systemDNS []string) bool {
+	return !exitPath || len(systemDNS) == 0
 }
 
 // dnsStageTimeout bounds one group of resolvers. The groups are tried in turn
@@ -294,7 +307,7 @@ func raceResolvers(
 			case dnsUsable(result.response):
 				return result.response
 			case len(result.response) > 0:
-				log.emit("debug", "dns: %s resolver %s answered %s", kind, result.server, dnsRcodeText(result.response))
+				log.emit("debug", "dns: %s resolver %s answered %s for %s", kind, result.server, dnsRcodeText(result.response), dnsQuestionLabel(query))
 				if errorAnswer == nil {
 					errorAnswer = result.response
 				}
@@ -302,6 +315,28 @@ func raceResolvers(
 		}
 	}
 	return errorAnswer
+}
+
+// dnsQuestionLabel names the question for the log. "name does not exist" says
+// nothing on its own: three names and both address types are usually in flight,
+// and a bare code cannot tell which one the resolver rejected.
+func dnsQuestionLabel(query []byte) string {
+	name, qtype, ok := dnsQuestion(query)
+	if !ok {
+		return "an unreadable question"
+	}
+	kind := "type" + strconv.Itoa(int(qtype))
+	switch qtype {
+	case 1:
+		kind = "A"
+	case 5:
+		kind = "CNAME"
+	case 16:
+		kind = "TXT"
+	case 28:
+		kind = "AAAA"
+	}
+	return strings.TrimSuffix(name, ".") + " " + kind
 }
 
 // dnsRcodeText names a response code for the log. The log is the only place a

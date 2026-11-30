@@ -79,3 +79,49 @@ func TestServfailKeepsTheID(t *testing.T) {
 		t.Fatalf("rcode = %d", dnsRcode(answer))
 	}
 }
+
+// The log line of a failed lookup names the name and the type: a bare
+// "name does not exist" cannot tell which of the queries in flight was
+// rejected, and .ygg names exist only as AAAA.
+func TestDNSQuestionLabelNamesNameAndType(t *testing.T) {
+	cases := []struct {
+		name  string
+		qtype uint16
+		want  string
+	}{
+		{"rutor.ygg", dnsTypeAAAA, "rutor.ygg AAAA"},
+		{"privatebin.ygg", 1, "privatebin.ygg A"},
+		{"howto.ygg", 16, "howto.ygg TXT"},
+	}
+	for _, tc := range cases {
+		query := dnsQuery(0x5555, tc.name, tc.qtype)
+		if got := dnsQuestionLabel(query); got != tc.want {
+			t.Errorf("label = %q, want %q", got, tc.want)
+		}
+	}
+	if got := dnsQuestionLabel([]byte{1, 2, 3}); got != "an unreadable question" {
+		t.Errorf("broken query label = %q", got)
+	}
+}
+
+// The exit's public list is asked on the real network only when the traffic
+// does not leave through the exit, or when no resolver of the real network is
+// known: with an exit in use those addresses belong to the relay.
+func TestPublicResolversDirectly(t *testing.T) {
+	cases := []struct {
+		name      string
+		exitPath  bool
+		systemDNS []string
+		want      bool
+	}{
+		{"no exit, carrier resolver known", false, []string{"213.87.142.95"}, true},
+		{"no exit, no carrier resolver", false, nil, true},
+		{"exit, no carrier resolver", true, nil, true},
+		{"exit, carrier resolver known", true, []string{"213.87.142.95"}, false},
+	}
+	for _, tc := range cases {
+		if got := publicResolversDirectly(tc.exitPath, tc.systemDNS); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

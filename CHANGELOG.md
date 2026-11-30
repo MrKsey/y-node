@@ -4,6 +4,16 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.48] — 2026-11-30
+
+### Fixed
+
+- **The forum of the network opens without an exit node.** A carrier resolver answers "no such name" for `forum.yggdrasil.link`, which exists only as an AAAA record of Yggdrasil, and without an exit the app stopped at that answer; the public resolver list is now asked directly on the real network, the same fallback the desktop client got in 1.5.16.
+
+### Added
+
+- **A failed lookup names the name and the record type in the log.** "Name does not exist" said nothing on its own, because several names and both address types are usually in flight at once.
+
 ## [1.5.47] — 2026-11-29
 
 ### Added
