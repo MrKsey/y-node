@@ -852,6 +852,42 @@ func (n *Node) CheckExitProfiles(timeoutMs int) string {
 	return manager.checkAll(ctx)
 }
 
+// WarmExit opens the UDP association of the active exit ahead of the first
+// datagram. A phone that just woke pays for the TCP control connection and the
+// relay dial on its first DNS query, and that query then runs out of budget
+// before the relay is up. Warming the association here keeps the first lookup
+// on the exit path.
+func (n *Node) WarmExit() {
+	n.mu.Lock()
+	manager := n.exit
+	running := n.running
+	n.mu.Unlock()
+	if !running || manager == nil || !manager.udpEnabled() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_, _ = manager.udpAssociation(ctx)
+	}()
+}
+
+// NotePathWarmup marks the moment the network path starts over. The first
+// seconds after a wake carry failures that say nothing about the exit, and the
+// log should not report them as an outage.
+func (n *Node) NotePathWarmup() {
+	n.mu.Lock()
+	manager := n.exit
+	router := n.dns
+	n.mu.Unlock()
+	if manager != nil {
+		manager.noteWarmup()
+	}
+	if router != nil {
+		router.noteWarmup()
+	}
+}
+
 // RegisterExit redeems an invite token on one exit profile. Registration needs
 // a live tunnel: the exit authenticates the source address of the request, and
 // that address only exists while the node is connected. An empty invite is

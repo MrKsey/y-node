@@ -234,6 +234,12 @@ type exitManager struct {
 	// every IPv6 packet, so it must not take a lock: the health map is updated
 	// by the status poll, which is far less frequent than the packet path.
 	ipv6Path atomic.Bool
+
+	// warmAt is when the path last started over, as unix nanoseconds. The first
+	// seconds after a start or a wake carry connections that raced the radio,
+	// and their fallback to the direct path is not an outage: it is logged at
+	// debug.
+	warmAt atomic.Int64
 }
 
 func newExitManager(raw string, inner *internalNet, direct *directDialer, log *goLogger) (*exitManager, error) {
@@ -249,6 +255,7 @@ func newExitManager(raw string, inner *internalNet, direct *directDialer, log *g
 		health: make(map[string]*profileHealth),
 		tokens: make(map[string]string),
 	}
+	m.noteWarmup()
 	for _, profile := range cfg.Profiles {
 		m.health[profile.ID] = &profileHealth{State: exitStateUnknown}
 	}
@@ -560,13 +567,29 @@ func (m *exitManager) DialContext(ctx context.Context, network, address string) 
 	}
 	cfg := m.config()
 	if cfg.FallbackDirect {
-		m.log.emit("warn", "the exit node is not reachable, using the direct connection")
+		m.warnEarly("the exit node is not reachable, using the direct connection")
 		return m.direct.DialContext(ctx, network, address)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no exit node is available")
 	}
 	return nil, lastErr
+}
+
+// noteWarmup marks the moment the path starts over: a start of the forwarding
+// stack or a wake of the device.
+func (m *exitManager) noteWarmup() {
+	m.warmAt.Store(time.Now().UnixNano())
+}
+
+// warnEarly logs a fallback as a warning, or as a debug line while the path is
+// still warming up after a start or a wake.
+func (m *exitManager) warnEarly(format string, args ...any) {
+	if time.Since(time.Unix(0, m.warmAt.Load())) < dnsWarmupQuiet {
+		m.log.emit("debug", format, args...)
+		return
+	}
+	m.log.emit("warn", format, args...)
 }
 
 func (m *exitManager) dialViaProfile(ctx context.Context, profile ExitProfile, ip net.IP, port int) (net.Conn, error) {

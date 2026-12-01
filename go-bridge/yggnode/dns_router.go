@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,6 +42,11 @@ type dnsRouter struct {
 	// lookup is the first sign that the overlay lost its route, and the link
 	// states say whether one link went silent or the whole tree is down.
 	links func() string
+	// warmAt is when the path last started over, as unix nanoseconds. The first
+	// seconds after a start or a wake carry lookups that ran before the path
+	// was ready, and their failures are not an outage: they are logged at
+	// debug instead of warn.
+	warmAt atomic.Int64
 }
 
 func newDNSRouter(
@@ -50,7 +56,7 @@ func newDNSRouter(
 	log *goLogger,
 	links func() string,
 ) *dnsRouter {
-	return &dnsRouter{
+	r := &dnsRouter{
 		cache:  make(map[string]dnsCacheEntry),
 		exit:   exit,
 		inner:  inner,
@@ -58,6 +64,14 @@ func newDNSRouter(
 		log:    log,
 		links:  links,
 	}
+	r.noteWarmup()
+	return r
+}
+
+// noteWarmup marks the moment the path starts over: a start of the forwarding
+// stack or a wake of the device.
+func (r *dnsRouter) noteWarmup() {
+	r.warmAt.Store(time.Now().UnixNano())
 }
 
 func isDNSVIP(addr net.IP) bool {
@@ -224,7 +238,7 @@ func (r *dnsRouter) resolveOrdinary(ctx context.Context, query []byte) ([]byte, 
 		if !cfg.FallbackDirect {
 			return errorAnswer, false
 		}
-		r.log.emit("warn", "dns: the exit resolver is unavailable, resolving directly")
+		r.warnEarly("dns: the exit resolver is unavailable, resolving directly")
 	}
 	// cfg.DNS holds the resolvers reached through the exit; the local ones are
 	// cfg.SystemDNS. A failed exit lookup falls back to the local network
@@ -276,6 +290,27 @@ func publicResolversDirectly(exitPath bool, systemDNS []string) bool {
 // parallel: the first usable answer wins, and a resolver that is down no longer
 // delays every name by its timeout.
 const dnsStageTimeout = 3 * time.Second
+
+// dnsUDPTimeout bounds the datagram attempt of one exit resolver. It stays
+// below the stage budget so the TCP attempt that follows starts with a live
+// context: the relay needs two dials before the first datagram leaves, and a
+// UDP attempt that spends the whole budget leaves TCP nothing.
+const dnsUDPTimeout = 1500 * time.Millisecond
+
+// dnsWarmupQuiet is how long after a start or a wake a failed lookup is logged
+// at debug. The first request of a wake races the radio and the peer
+// handshake, and its failure says nothing about the exit.
+const dnsWarmupQuiet = 10 * time.Second
+
+// warnEarly logs a lookup failure as a warning, or as a debug line while the
+// path is still warming up.
+func (r *dnsRouter) warnEarly(format string, args ...any) {
+	if time.Since(time.Unix(0, r.warmAt.Load())) < dnsWarmupQuiet {
+		r.log.emit("debug", format, args...)
+		return
+	}
+	r.log.emit("warn", format, args...)
+}
 
 // resolverResult is one answer of the parallel race.
 type resolverResult struct {
@@ -394,9 +429,11 @@ func (r *dnsRouter) queryExit(ctx context.Context, server string, query []byte) 
 		}
 	}
 	if r.exit.udpEnabled() {
-		response, err := queryDNSDatagram(ctx, func(ctx context.Context, _, address string) (net.Conn, error) {
+		udpCtx, udpCancel := context.WithTimeout(ctx, dnsUDPTimeout)
+		response, err := queryDNSDatagram(udpCtx, func(ctx context.Context, _, address string) (net.Conn, error) {
 			return r.exit.DialContext(ctx, "udp", address)
 		}, address, query)
+		udpCancel()
 		switch {
 		case err != nil:
 			r.log.emit("debug", "dns: exit UDP resolver %s: %v", server, err)

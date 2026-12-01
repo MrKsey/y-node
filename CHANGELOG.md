@@ -4,6 +4,17 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.50] — 2026-12-01
+
+### Fixed
+
+- **A wake keeps an exit link that still answers.** Waking up recreated every peer link, including the pinned exit, so a live session was closed and the exit started a fresh uptime; the app now sends one request through the overlay first and only redials the links that stay silent.
+- **The first lookup after a wake no longer pays for the relay dial.** The UDP association of the exit is opened ahead of the first datagram, at start and on wake, so a DNS query does not spend its budget on two dials and a handshake.
+- **A UDP lookup leaves time for its TCP fallback.** The datagram attempt took the whole stage budget and the TCP attempt started with an expired context, so a resolver that never answered killed the query that TCP could have served.
+- **The drop line describes the link at the moment it died.** The counters came from the last supervisor tick, and in the "exit node only" mode the supervisor parks for the whole screen-off period, so the line showed an uptime of hours for a link that had just been dialled.
+- **A silent exit is noticed and healed sooner.** The health poll now uses a shorter budget and the recovery ladder waits ten seconds between steps instead of twenty.
+- **The first seconds after a start no longer look like an outage.** A lookup or a connection that raced the radio while the path was warming up is logged at debug, not as a warning.
+
 ## [1.5.49] — 2026-11-30
 
 ### Fixed

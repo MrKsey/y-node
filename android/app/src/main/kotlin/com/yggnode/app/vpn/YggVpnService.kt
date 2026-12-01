@@ -109,7 +109,7 @@ class YggVpnService : VpnService() {
         /** Wait between the steps of the exit recovery ladder. Each step is
          *  followed by one fresh health poll: a link that was just dialled has
          *  to be given a moment to handshake before the next step is blamed. */
-        private const val EXIT_HEAL_STAGE_MS = 20_000L
+        private const val EXIT_HEAL_STAGE_MS = 10_000L
 
         /** How long a rebuild waits before the node is started again. One
          *  second lets the old sockets close and the radio settle. */
@@ -434,6 +434,13 @@ class YggVpnService : VpnService() {
         Thread(r, "ygg-pool").apply { isDaemon = true }
     }
 
+    /** Snapshots for the drop line run here. The Go logger calls back on a
+     *  goroutine of the core, and the peer table is an actor call that must not
+     *  block it: a busy core would then stall the link it is reporting. */
+    private val snapshotWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ygg-snapshot").apply { isDaemon = true }
+    }
+
     /** Set as soon as a disconnect is requested, so a queued connect stops. */
     @Volatile
     private var stopRequested = false
@@ -459,7 +466,13 @@ class YggVpnService : VpnService() {
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastDropDetailsAt > DROP_DETAILS_GAP_MS) {
                     lastDropDetailsAt = now
-                    ConnectionLog.append("INFO", "link drop: ${linkDropDetails()}")
+                    // The snapshot reads the peer table of the core. This
+                    // callback runs on a goroutine of that same core, so the
+                    // read happens off it: a stuck actor must not hold up the
+                    // link that is being reported.
+                    snapshotWorker.execute {
+                        ConnectionLog.append("INFO", "link drop: ${linkDropDetails()}")
+                    }
                 }
             }
         }
@@ -762,6 +775,7 @@ class YggVpnService : VpnService() {
         }
         worker.shutdown()
         poolWorker.shutdownNow()
+        snapshotWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -860,6 +874,8 @@ class YggVpnService : VpnService() {
         VpnState.setStage("network")
         startSupervisor(peers)
         VpnState.setStage("peers")
+        // The first lookup of an app should not pay for the UDP relay dial.
+        node.warmExit()
 
         isActive = true
         lastEstablishedAt = SystemClock.elapsedRealtime()
@@ -1558,6 +1574,9 @@ class YggVpnService : VpnService() {
             cancelScreenPoll()
             val offAt = screenOffAt
             screenOffAt = 0L
+            // The first requests after a wake race the radio. Their failures
+            // are not an outage, and the log should not say they are.
+            node.notePathWarmup()
             if (screenPaused) {
                 resumeFromScreenOff()
                 return
@@ -1630,6 +1649,22 @@ class YggVpnService : VpnService() {
         worker.execute {
             val sup = supervisor
             if (sup != null) {
+                // The exit association and the pinned link may have survived
+                // the sleep. Warming the relay first keeps the first DNS query
+                // after the wake inside its budget.
+                node.warmExit()
+                // A link that carries a request is alive, whatever the sleep
+                // did to the socket. Recreating it then costs the exit session
+                // and a handshake for nothing, and the exit reports the drop as
+                // a fresh uptime. Only a link that stays silent is redialled.
+                if (probeOverlay()) {
+                    ConnectionLog.append(
+                        "INFO",
+                        "the overlay answers after $reason, keeping the peer links",
+                    )
+                    sup.setExitOnly(false)
+                    return@execute
+                }
                 // The peers dropped by the "exit node only" mode are restored
                 // first: a restore dials them afresh, and restarting a fresh
                 // link would only cancel it again.
@@ -2152,7 +2187,7 @@ class YggVpnService : VpnService() {
                 }
                 val status = try {
                     node.checkExitProfiles(
-                        (current.exitProfiles.size * 6000 + 4000).toLong(),
+                        (current.exitProfiles.size * 3000 + 3000).toLong(),
                     )
                 } catch (t: Throwable) {
                     ConnectionLog.append("WARN", "exit health check failed: ${t.message}")
@@ -2630,7 +2665,16 @@ class YggVpnService : VpnService() {
 
     /** Every configured link with its uptime and counters, for a drop line. */
     private fun linkList(): String {
-        val raw = lastPeersJson
+        // The figures are read from the core right now. The published snapshot
+        // only moves on a supervisor tick, and in the "exit node only" mode the
+        // supervisor parks for the whole screen-off period: the old figures
+        // then describe a link that has been up for hours, not the one that
+        // just died.
+        val raw = try {
+            node.peersJSON
+        } catch (_: Throwable) {
+            ""
+        }.ifBlank { lastPeersJson }
         if (raw.isBlank()) return "none"
         return try {
             val arr = JSONArray(raw)
