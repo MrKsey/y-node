@@ -1120,7 +1120,7 @@ class AppSettings {
     this.autoReplace = false,
     this.deadPeerTimeoutSec = 90,
     this.healthCheckSec = 30,
-    this.keepAliveSec = 0,
+    this.keepAliveSec = 25,
     this.dnsMode = DnsMode.yggdrasil,
     this.dnsServers = const ['308:84:68:55::', '308:25:40:bd::'],
     this.mtu = 1280,

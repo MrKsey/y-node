@@ -73,11 +73,11 @@ const (
 	// sooner only keeps the window full.
 	tokenRetryBackoff = 2 * time.Minute
 
-	// exitProbeTimeout is the budget of the SOCKS greeting that follows a
-	// failed status call. The status call runs on the caller's context, which
-	// has just expired; the probe needs its own short one or every dial fails
-	// before the socket is opened.
-	exitProbeTimeout = 3 * time.Second
+	// exitCheckBudget caps one status request of a profile. A profile that
+	// cannot answer its own API in this time is not going to make the user
+	// happier by waiting longer: the card gets a verdict and the next poll
+	// tries again.
+	exitCheckBudget = 8 * time.Second
 )
 
 type profileHealth struct {
@@ -909,6 +909,23 @@ func (m *exitManager) markSuccess(id string, latency time.Duration) {
 	health.APIMissing = false
 }
 
+// markChecking clears the verdict of the previous poll before a new one runs.
+// A card that keeps "Unreachable" while the request is still in flight makes a
+// slow exit look dead; "Connecting" is the honest state for that window.
+func (m *exitManager) markChecking(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	health, ok := m.health[id]
+	if !ok {
+		health = &profileHealth{}
+		m.health[id] = health
+	}
+	health.State = exitStateUnknown
+	health.Error = ""
+	health.CheckedAt = 0
+	health.APIMissing = false
+}
+
 // markProxy records a profile whose SOCKS port answers but whose status API
 // does not. That is a plain SOCKS5 proxy: the data path works, the counters
 // and the allowlist flags are simply not there, so the profile stays online.
@@ -1660,14 +1677,19 @@ func (m *exitManager) probeSOCKS(ctx context.Context, profile ExitProfile) (time
 // /v1/status, and its card must not claim the exit is down while the traffic
 // flows through it.
 //
-// The probe runs on its own short budget: the caller's context has just expired
-// with the status request, and a dial on a dead context fails before the socket
-// is even opened. That made every timed-out status call report the exit
-// unreachable without ever asking its data path.
-func (m *exitManager) markUnavailable(profile ExitProfile, apiErr error) error {
-	probeCtx, cancel := context.WithTimeout(context.Background(), exitProbeTimeout)
-	defer cancel()
-	if latency, err := m.probeSOCKS(probeCtx, profile); err == nil {
+// The probe runs on the caller's context, so it can never outlive the budget
+// of the check: a status call that used the whole budget leaves nothing for a
+// second request, and adding three more seconds made the button slower than
+// the timeout it promised.
+func (m *exitManager) markUnavailable(ctx context.Context, profile ExitProfile, apiErr error) error {
+	// The budget of the check ran out before the exit could be asked: this is
+	// not a verdict about the exit, and the previous state must stay. Marking
+	// it unreachable here made a whole-list poll turn every profile red as
+	// soon as its deadline expired.
+	if ctx.Err() != nil {
+		return apiErr
+	}
+	if latency, err := m.probeSOCKS(ctx, profile); err == nil {
 		m.markProxy(profile.ID, latency)
 		return nil
 	}
@@ -1679,24 +1701,30 @@ func (m *exitManager) checkProfile(ctx context.Context, profile ExitProfile) err
 	if m.inner == nil && m.dialAPI == nil {
 		return errors.New("the Yggdrasil stack is not available")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	started := time.Now()
 	token := m.profileToken(profile)
 	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		code, raw, err := m.apiCall(ctx, profile, http.MethodGet, "/v1/status", nil, token)
 		if err != nil {
-			return m.markUnavailable(profile, fmt.Errorf("status API: %w", err))
+			return m.markUnavailable(ctx, profile, fmt.Errorf("status API: %w", err))
 		}
 		if code != http.StatusOK {
 			var failure struct {
 				Error string `json:"error"`
 			}
 			_ = json.Unmarshal(raw, &failure)
-			return m.markUnavailable(profile,
+			return m.markUnavailable(ctx, profile,
 				fmt.Errorf("status API returned status %d (%s)", code, failure.Error))
 		}
 		var payload exitAPIStatus
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return m.markUnavailable(profile, fmt.Errorf("status API: %w", err))
+			return m.markUnavailable(ctx, profile, fmt.Errorf("status API: %w", err))
 		}
 		// A pre-1.3 exit sends no auth fields and always sends the full
 		// status, so a missing mode must not be read as "refused".
@@ -1737,14 +1765,45 @@ func (m *exitManager) checkProfile(ctx context.Context, profile ExitProfile) err
 	}
 }
 
-// checkAll refreshes every profile and returns the new status JSON.
+// checkAll refreshes every profile and returns the new status JSON. The checks
+// run in parallel with one budget each: a silent profile must not consume the
+// time of the others, and the whole call must fit into the caller's deadline
+// instead of adding one timeout after another.
 func (m *exitManager) checkAll(ctx context.Context) string {
 	cfg := m.config()
-	if cfg.Enabled {
-		for _, profile := range cfg.Profiles {
-			if ctx.Err() != nil {
-				break
+	if cfg.Enabled && len(cfg.Profiles) > 0 {
+		budget := exitCheckBudget
+		if deadline, ok := ctx.Deadline(); ok {
+			if left := time.Until(deadline); left < budget {
+				budget = left
 			}
+		}
+		if budget < time.Second {
+			budget = time.Second
+		}
+		var wg sync.WaitGroup
+		for _, profile := range cfg.Profiles {
+			wg.Add(1)
+			go func(profile ExitProfile) {
+				defer wg.Done()
+				checkCtx, cancel := context.WithTimeout(ctx, budget)
+				defer cancel()
+				_ = m.checkProfile(checkCtx, profile)
+			}(profile)
+		}
+		wg.Wait()
+	}
+	return m.statusJSON()
+}
+
+// checkOne refreshes one profile and returns the new status JSON. An empty id
+// selects the active profile. The profile is marked as checking first, so the
+// card shows "Connecting" instead of the stale verdict of the previous poll
+// while a slow exit is being asked.
+func (m *exitManager) checkOne(ctx context.Context, id string) string {
+	if m.config().Enabled {
+		if profile, ok := m.profile(id); ok {
+			m.markChecking(profile.ID)
 			_ = m.checkProfile(ctx, profile)
 		}
 	}

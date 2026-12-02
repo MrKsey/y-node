@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -439,5 +441,112 @@ func TestCleanServersKeepsANonDefaultPort(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("cleanServers = %v, want %v", got, want)
 		}
+	}
+}
+
+// twoProfileManager wires a manager to two local servers, one per profile, so
+// a test can tell which profile was asked and how long it took.
+func twoProfileManager(t *testing.T, slow, fast http.Handler) *exitManager {
+	t.Helper()
+	slowServer := httptest.NewServer(slow)
+	t.Cleanup(slowServer.Close)
+	fastServer := httptest.NewServer(fast)
+	t.Cleanup(fastServer.Close)
+	return &exitManager{
+		cfg: exitConfig{
+			Enabled: true,
+			Profiles: []ExitProfile{
+				{ID: "slow", Name: "slow", Address: "200::1", SocksPort: 1080, APIPort: 1081},
+				{ID: "fast", Name: "fast", Address: "200::2", SocksPort: 1080, APIPort: 1081},
+			},
+			ActiveID: "slow",
+		},
+		log: &goLogger{},
+		health: map[string]*profileHealth{
+			"slow": {State: exitStateUnknown},
+			"fast": {State: exitStateUnknown},
+		},
+		tokens: map[string]string{},
+		dialAPI: func(ctx context.Context, _, address string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			target := slowServer.Listener.Addr().String()
+			if host == "200::2" {
+				target = fastServer.Listener.Addr().String()
+			}
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, "tcp", target)
+		},
+	}
+}
+
+// A silent profile must not consume the time of the others: the check of every
+// profile runs at once, and the button waits for the slowest one, not for the
+// sum of all of them.
+func TestCheckAllRunsProfilesInParallel(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		writeAPITestJSON(w, map[string]any{"ok": true})
+	})
+	manager := twoProfileManager(t, handler, handler)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	started := time.Now()
+	manager.checkAll(ctx)
+	elapsed := time.Since(started)
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("checkAll took %v, the profiles were checked one after another", elapsed)
+	}
+}
+
+// The card checks the profile that carries traffic. The other configured
+// profiles are not what the user pressed the button for, and asking them only
+// makes the answer slower.
+func TestCheckOneAsksOnlyTheSelectedProfile(t *testing.T) {
+	var slowCalls, fastCalls atomic.Int32
+	handler := func(counter *atomic.Int32) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			counter.Add(1)
+			writeAPITestJSON(w, map[string]any{"ok": true})
+		})
+	}
+	manager := twoProfileManager(t, handler(&slowCalls), handler(&fastCalls))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	manager.checkOne(ctx, "fast")
+	if fastCalls.Load() != 1 {
+		t.Fatalf("the selected profile was asked %d time(s), want 1", fastCalls.Load())
+	}
+	if slowCalls.Load() != 0 {
+		t.Fatalf("an unselected profile was asked %d time(s), want 0", slowCalls.Load())
+	}
+}
+
+// The verdict of the previous poll must not survive the start of a new one: a
+// card that keeps "Unreachable" while the request is in flight reads as a dead
+// exit, and a wake starts the path over.
+func TestResetExitHealthClearsTheVerdict(t *testing.T) {
+	manager := &exitManager{
+		cfg: exitConfig{
+			Enabled:  true,
+			Profiles: []ExitProfile{{ID: "e", Name: "e", Address: "200::1"}},
+			ActiveID: "e",
+		},
+		health: map[string]*profileHealth{
+			"e": {State: exitStateUnreachable, Error: "status API: context deadline exceeded", CheckedAt: 1},
+		},
+		tokens: map[string]string{},
+	}
+	manager.markChecking("e")
+	item := manager.status().Profiles[0]
+	if item.State != exitStateUnknown {
+		t.Fatalf("state = %q, want unknown", item.State)
+	}
+	if item.Error != "" {
+		t.Fatalf("error = %q, want it cleared", item.Error)
 	}
 }

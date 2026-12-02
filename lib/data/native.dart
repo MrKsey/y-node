@@ -102,7 +102,7 @@ class Native {
     try {
       final ok = await _vpn
           .invokeMethod<bool>('refreshPeers')
-          .timeout(const Duration(seconds: 5), onTimeout: () => false);
+          .timeout(const Duration(seconds: 12), onTimeout: () => false);
       return ok ?? false;
     } on PlatformException {
       return false;
@@ -197,13 +197,21 @@ class Native {
     }
   }
 
-  /// Asks every exit profile's status API whether this node is allowed.
-  static Future<ExitStatus?> checkExitProfiles({int timeoutMs = 8000}) async {
+  /// Asks the selected exit profile's status API whether this node is allowed.
+  /// An empty [profileId] means the active profile: the card checks the node
+  /// that carries traffic, not every profile the user stored.
+  static Future<ExitStatus?> checkExitProfiles({
+    String profileId = '',
+    int timeoutMs = 8000,
+  }) async {
     try {
       final raw = await _vpn
-          .invokeMethod<String>('checkExit', {'timeoutMs': timeoutMs})
+          .invokeMethod<String>('checkExit', {
+            'profileId': profileId,
+            'timeoutMs': timeoutMs,
+          })
           .timeout(
-            Duration(milliseconds: timeoutMs + 10000),
+            Duration(milliseconds: timeoutMs + 6000),
             onTimeout: () => null,
           );
       return ExitStatus.tryParse(raw);

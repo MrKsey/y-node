@@ -108,6 +108,11 @@ class ExitStatusUi {
     switch (status.state) {
       case 'online':
         final active = status.active;
+        if (active != null && active.state == 'unknown') {
+          // The selected profile is being checked again: a fresh poll was
+          // started, and the previous verdict says nothing about this moment.
+          return ExitUiState.connecting;
+        }
         if (active != null &&
             active.state != 'online' &&
             status.profiles.any((profile) => profile.state == 'online')) {

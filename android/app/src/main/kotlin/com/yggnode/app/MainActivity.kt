@@ -212,9 +212,11 @@ class MainActivity : FlutterActivity() {
 
             "refreshPeers" -> {
                 // Wait for the supervisor to finish the tick: the UI shows the
-                // confirmation only after the list was really re-read.
+                // confirmation only after the list was really re-read. The heal
+                // that follows a failed probe runs in the background, so this
+                // call stays inside the window the app waits for.
                 worker.execute {
-                    val ok = YggVpnService.refreshPeersBlocking(2500)
+                    val ok = YggVpnService.refreshPeersBlocking(6000)
                     mainHandler.post { result.success(ok) }
                 }
             }
@@ -258,8 +260,11 @@ class MainActivity : FlutterActivity() {
 
             "checkExit" -> {
                 val timeout = call.argument<Int>("timeoutMs") ?: 8000
+                // An empty id means "the active profile": the card checks the
+                // node that carries traffic, not every profile the user stored.
+                val profileId = call.argument<String>("profileId") ?: ""
                 worker.execute {
-                    val json = YggVpnService.checkExitProfiles(timeout)
+                    val json = YggVpnService.checkExitProfiles(profileId, timeout)
                     mainHandler.post { result.success(json) }
                 }
             }

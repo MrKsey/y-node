@@ -2072,8 +2072,12 @@ class AppState extends ChangeNotifier {
     checkingExit = true;
     notifyListeners();
     try {
+      // Only the selected profile is checked: it is the one the card shows and
+      // the one carrying traffic. Checking every stored profile made one
+      // silent node delay the answer of the active one.
       final status = await Native.checkExitProfiles(
-        timeoutMs: settings.exitProfiles.length * 6000 + 4000,
+        profileId: settings.exitActiveProfile?.id ?? '',
+        timeoutMs: 8000,
       );
       if (status != null) {
         _adoptExitStatus(status);

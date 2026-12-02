@@ -353,7 +353,12 @@ func (n *Node) Start(cfgJSON string) error {
 		n.mu.Unlock()
 	}
 
-	n.logger.emit("info", "node started: address=%s peers=%d mtu=%d", net.IP(addr[:]).String(), added, mtu)
+	keepAlive := "off"
+	if sc.KeepAlive > 0 {
+		keepAlive = fmt.Sprintf("%ds", sc.KeepAlive)
+	}
+	n.logger.emit("info", "node started: address=%s peers=%d mtu=%d keepalive=%s",
+		net.IP(addr[:]).String(), added, mtu, keepAlive)
 	return nil
 }
 
@@ -864,15 +869,55 @@ func (n *Node) CheckExitProfiles(timeoutMs int) string {
 	if manager == nil {
 		return `{"enabled":false,"state":"off","profiles":[]}`
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), exitTimeout(timeoutMs))
+	defer cancel()
+	return manager.checkAll(ctx)
+}
+
+// CheckExitProfile asks one exit profile's status API whether this node is
+// allowed. An empty profileID selects the active profile. The card uses this:
+// checking the other configured profiles cannot make the selected node answer
+// any faster, and a profile that is not carrying traffic is not what the user
+// pressed the button for.
+func (n *Node) CheckExitProfile(profileID string, timeoutMs int) string {
+	n.mu.Lock()
+	manager := n.exit
+	n.mu.Unlock()
+	if manager == nil {
+		return `{"enabled":false,"state":"off","profiles":[]}`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), exitTimeout(timeoutMs))
+	defer cancel()
+	return manager.checkOne(ctx, profileID)
+}
+
+// ResetExitHealth clears the last verdict of a profile. The Android service
+// calls it when a failed poll is discounted (a fresh link, a cancelled
+// handshake): the card must show "Connecting" instead of the stale
+// "Unreachable" until the next poll answers.
+func (n *Node) ResetExitHealth(profileID string) {
+	n.mu.Lock()
+	manager := n.exit
+	n.mu.Unlock()
+	if manager == nil {
+		return
+	}
+	if profile, ok := manager.profile(profileID); ok {
+		manager.markChecking(profile.ID)
+	}
+}
+
+// exitTimeout normalises the budget of one exit check. The old per-profile
+// formula made the button wait for the sum of the profiles; the check now runs
+// in parallel and one request gets this much time.
+func exitTimeout(timeoutMs int) time.Duration {
 	if timeoutMs < 1000 {
 		timeoutMs = 8000
 	}
 	if timeoutMs > 30000 {
 		timeoutMs = 30000
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
-	defer cancel()
-	return manager.checkAll(ctx)
+	return time.Duration(timeoutMs) * time.Millisecond
 }
 
 // WarmExit opens the UDP association of the active exit ahead of the first

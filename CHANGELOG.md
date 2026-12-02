@@ -4,6 +4,16 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.55] — 2026-12-03
+
+### Fixed
+
+- **"Check now" asks only the selected exit and answers in seconds.** The button checked every stored profile one after another on one shared budget, so a silent profile made the selected node wait for the whole timeout and the SOCKS probe after it added seconds more; the card now checks the active profile alone, and the background health poll runs the profiles in parallel with eight seconds each.
+- **A check that ran out of budget no longer marks the exit unreachable.** The probe after a failed status call had its own three-second context, so the button could outlast the timeout it promised and still report a dead node; a check with an expired budget now leaves the previous state alone.
+- **The exit card stops showing "Degraded" after a wake.** The verdict from before the sleep stayed on screen until the next poll answered, and a poll that ran while the fresh link was still handshaking was discarded without clearing it; the card now shows "Connecting" from the moment the screen comes back and a fresh check starts.
+- **"Re-check now" no longer reports "The node did not answer".** The app waited five seconds for a call that probed the overlay for 2.5 seconds, recreated every link, waited again and only then asked the supervisor; the button now returns the supervisor's read, and the probe and the heal run in the background.
+- **A keepalive is on by default.** A carrier NAT forgets a silent mapping in tens of seconds, and the default of zero left every link without one; a fresh install now sends a frame every 25 seconds, and the node log names the interval it started with.
+
 ## [1.5.54] — 2026-12-02
 
 ### Added

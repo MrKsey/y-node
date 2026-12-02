@@ -162,9 +162,10 @@ data class Settings(
     val autoReplace: Boolean = true,
     val deadPeerTimeoutSec: Int = 90,
     val healthCheckSec: Int = 30,
-    /** Seconds between keepalive frames on an idle peer link. Zero disables
-     *  them: the link then only answers the keepalives of the other side. */
-    val keepAliveSec: Int = 0,
+    /** Seconds between keepalive frames on an idle peer link. A carrier NAT
+     *  forgets a silent mapping in tens of seconds, so the default keeps it
+     *  alive; zero disables the frames. */
+    val keepAliveSec: Int = 25,
     val dnsMode: String = DNS_YGGDRASIL,
     val dnsServers: List<String> = DEFAULT_DNS,
     val mtu: Int = 1280,

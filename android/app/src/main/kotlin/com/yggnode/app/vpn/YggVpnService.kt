@@ -96,6 +96,11 @@ class YggVpnService : VpnService() {
          *  before its link is recreated. One failed poll can be a hiccup. */
         private const val EXIT_UNREACHABLE_BEFORE_RESTART = 2
 
+        /** Budget of one status request in the health loop. The Go bridge caps
+         *  a single profile at the same value, so a silent exit cannot hold the
+         *  loop for the sum of every profile. */
+        private const val EXIT_CHECK_MS = 8_000L
+
         /** The first wait after an exit link was recreated, and the cap it
          *  doubles up to while the exit stays unreachable. A node that is
          *  really offline must not be redialled every minute. */
@@ -137,8 +142,10 @@ class YggVpnService : VpnService() {
 
         /** How long one overlay check may take. The check is a single request
          *  that has to leave the phone and come back through Yggdrasil, so a
-         *  dead overlay costs this much and no more. */
-        private const val OVERLAY_PROBE_MS = 2_500L
+         *  dead overlay costs this much and no more. The status API gets the
+         *  same eight-second budget as the health poll; 2.5 seconds used to
+         *  call a slow but live path dead. */
+        private const val OVERLAY_PROBE_MS = 5_000L
 
         /** How long a freshly dialled link needs before the overlay check means
          *  anything: the handshake is a few round trips on a radio that may
@@ -335,15 +342,17 @@ class YggVpnService : VpnService() {
             }
         }
 
-        /** Asks every exit profile's status API whether this node is allowed.
-         *  A profile that does not answer gets the same link restart a wake
-         *  does, so the button fixes the tunnel instead of only reporting it. */
-        fun checkExitProfiles(timeoutMs: Int): String {
+        /** Asks one exit profile's status API whether this node is allowed.
+         *  An empty id selects the active profile. A profile that does not
+         *  answer gets the same link heal a wake does, in the background: the
+         *  button returns the answer of this moment instead of waiting for a
+         *  handshake it did not ask for. */
+        fun checkExitProfiles(profileId: String, timeoutMs: Int): String {
             val service = instance
                 ?: return """{"error":"the tunnel is not running"}"""
             return try {
-                val raw = service.node.checkExitProfiles(timeoutMs.toLong())
-                service.healExitOnDemand(raw)
+                val raw = service.node.checkExitProfile(profileId, timeoutMs.toLong())
+                service.healExitOnDemand(raw, profileId)
                 raw
             } catch (t: Throwable) {
                 ConnectionLog.append("WARN", "exit check failed: ${t.message}")
@@ -472,6 +481,18 @@ class YggVpnService : VpnService() {
     private val poolWorker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ygg-pool").apply { isDaemon = true }
     }
+
+    /** Link healing runs here. A probe and a redial can take half a minute, and
+     *  neither the UI nor the connect path may wait for them. One thread keeps
+     *  the heals ordered instead of closing the same link twice. */
+    private val healWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ygg-heal").apply { isDaemon = true }
+    }
+
+    /** True while a link heal is running. The health ladder and the buttons
+     *  must not redial the same links twice. */
+    @Volatile
+    private var healInFlight = false
 
     /** Snapshots for the drop line run here. The Go logger calls back on a
      *  goroutine of the core, and the peer table is an actor call that must not
@@ -837,6 +858,7 @@ class YggVpnService : VpnService() {
         }
         worker.shutdown()
         poolWorker.shutdownNow()
+        healWorker.shutdownNow()
         snapshotWorker.shutdownNow()
         super.onDestroy()
     }
@@ -1815,13 +1837,15 @@ class YggVpnService : VpnService() {
         if (!isActive || stopping) return false
         val current = prefs.settings()
         if (current.exitActive()) {
+            val profile = current.exitProfiles.firstOrNull { it.id == current.exitActiveId }
+                ?: current.exitProfiles.firstOrNull()
             val raw = try {
-                node.checkExitProfiles(timeoutMs)
+                node.checkExitProfile(profile?.id ?: "", timeoutMs)
             } catch (t: Throwable) {
                 ConnectionLog.append("WARN", "overlay check failed: ${t.message}")
                 return false
             }
-            return exitAnswered(raw)
+            return exitAnswered(raw, profile?.id ?: "")
         }
         // The configured resolvers are used when they point into the overlay.
         // A check of the network itself must not depend on the DNS mode the
@@ -1840,14 +1864,17 @@ class YggVpnService : VpnService() {
         return dnsAnswered(raw)
     }
 
-    /** True when at least one exit profile answered. A refusal still counts: it
-     *  proves the request reached the exit through the overlay. */
-    private fun exitAnswered(raw: String): Boolean {
+    /** True when the selected exit profile answered. A refusal still counts: it
+     *  proves the request reached the exit through the overlay. An empty id
+     *  keeps the old "any profile" behaviour for callers without a selection. */
+    private fun exitAnswered(raw: String, profileId: String = ""): Boolean {
         if (raw.isBlank()) return false
         return try {
             val profiles = JSONObject(raw).optJSONArray("profiles") ?: return false
             for (index in 0 until profiles.length()) {
-                val state = profiles.optJSONObject(index)?.optString("state").orEmpty()
+                val item = profiles.optJSONObject(index) ?: continue
+                if (profileId.isNotEmpty() && item.optString("id") != profileId) continue
+                val state = item.optString("state")
                 if (state == "online" || state == "denied") return true
             }
             false
@@ -1890,44 +1917,113 @@ class YggVpnService : VpnService() {
     }
 
     /**
-     * The "Re-check now" path: one overlay check, a link restart when it fails,
-     * and the fresh peer list for the panel. The user who presses the button
-     * waits for a tunnel that carries traffic, not for a list that was re-read.
+     * Runs one link heal at a time. The probe and the redial are slow and the
+     * user must not wait for them: the caller gets its answer first, and the
+     * heal continues on its own thread.
+     */
+    private fun startHeal(block: () -> Unit) {
+        if (healInFlight) return
+        healInFlight = true
+        healWorker.execute {
+            try {
+                block()
+            } catch (t: Throwable) {
+                ConnectionLog.append("WARN", "link heal failed: ${t.message}")
+            } finally {
+                healInFlight = false
+            }
+        }
+    }
+
+    /** The exit profile the tunnel is carrying traffic through, if any. */
+    private fun activeExitProfile(): ExitProfile? {
+        val current = prefs.settings()
+        if (!current.exitActive()) return null
+        return current.exitProfiles.firstOrNull { it.id == current.exitActiveId }
+            ?: current.exitProfiles.firstOrNull()
+    }
+
+    /**
+     * Clears the last verdict of the active exit. The card then shows
+     * "Connecting" while a fresh poll is on its way, instead of a stale
+     * "Unreachable" or "Degraded" from before the wake. Only the bridge knows
+     * which profile is active, so the id comes from the settings and the
+     * bridge resolves it.
+     */
+    private fun resetExitVerdict() {
+        if (!isActive || stopping) return
+        val id = activeExitProfile()?.id ?: return
+        try {
+            node.resetExitHealth(id)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * The "Re-check now" path: the fresh peer list for the panel, then one
+     * overlay check and a link heal in the background. The button reports what
+     * the supervisor read, not the result of a handshake that may take half a
+     * minute; the heal still runs, so a tunnel that was really dead recovers.
      */
     private fun refreshPeersOnDemand(timeoutMs: Long): Boolean {
         val sup = supervisor ?: return false
         if (!isActive || stopping) return false
-        val probeMs = timeoutMs.coerceIn(1_000L, 5_000L)
-        if (!probeOverlay(probeMs)) {
+        val waitMs = timeoutMs.coerceIn(1_000L, 6_000L)
+        if (!sup.requestCheckAndWait(waitMs)) {
+            // The tick is still running: the panel will read its result on the
+            // next frame, and the user must not see "the node did not answer"
+            // for a tunnel that is up. The heal below still runs.
             ConnectionLog.append(
-                "WARN",
-                "the overlay does not answer on demand, recreating every link",
+                "DEBUG",
+                "the supervisor tick did not finish within ${waitMs}ms, refreshing in the background",
             )
-            ConnectionLog.append("WARN", coreStats(""))
-            sup.restartLinks(sup.currentPeers(), "the overlay check failed on demand")
-            sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
-            probeOverlay(probeMs)
         }
-        return sup.requestCheckAndWait(probeMs)
+        startHeal {
+            if (!probeOverlay()) {
+                ConnectionLog.append(
+                    "WARN",
+                    "the overlay does not answer on demand, recreating every link",
+                )
+                ConnectionLog.append("WARN", coreStats(""))
+                sup.restartLinks(sup.currentPeers(), "the overlay check failed on demand")
+                sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
+                probeOverlay()
+            }
+        }
+        return true
     }
 
     /**
      * The exit card's "Check now": a profile that did not answer gets the same
-     * link restart a wake does. The answer is returned as it came, so the panel
-     * shows the state of this moment; the caller re-reads it after the heal.
+     * link heal a wake does, in the background. The answer is returned as it
+     * came, so the panel shows the state of this moment; the caller re-reads it
+     * after the heal.
      */
-    private fun healExitOnDemand(raw: String) {
-        if (exitAnswered(raw)) return
+    private fun healExitOnDemand(raw: String, profileId: String) {
+        if (exitAnswered(raw, profileId)) return
         if (!isActive || stopping) return
-        val sup = supervisor ?: return
-        ConnectionLog.append(
-            "WARN",
-            "the exit does not answer on demand, recreating every link",
-        )
-        ConnectionLog.append("WARN", peerSummary())
-        ConnectionLog.append("WARN", coreStats(""))
-        sup.restartLinks(sup.currentPeers(), "the exit check failed on demand")
-        sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
+        val profile = activeExitProfile() ?: return
+        // A link that was just dialled is still handshaking: the failed check
+        // proves nothing, and closing it now only restarts the same race.
+        val linkAge = supervisor?.pinnedLinkAgeMs() ?: -1L
+        if (linkAge in 0L until EXIT_LINK_FRESH_MS) {
+            ConnectionLog.append(
+                "DEBUG",
+                "the exit link is ${linkAge}ms old, not healing on demand",
+            )
+            return
+        }
+        startHeal {
+            ConnectionLog.append(
+                "WARN",
+                "the exit does not answer on demand, recreating every link",
+            )
+            ConnectionLog.append("WARN", peerSummary())
+            ConnectionLog.append("WARN", coreStats(profile.address))
+            val sup = supervisor ?: return@startHeal
+            sup.restartLinks(sup.currentPeers(), "the exit check failed on demand")
+            sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
+        }
     }
 
     /**
@@ -2004,6 +2100,10 @@ class YggVpnService : VpnService() {
         // figures belong to the supervisor, and its next tick may be a minute
         // away. A window that comes back reads the node right away.
         worker.execute { supervisor?.publishNow() }
+        // A wake is the moment the previous verdict stops being trustworthy:
+        // the radio and the path start over. Without this the card keeps
+        // "Degraded" from before the sleep until the fresh poll answers.
+        resetExitVerdict()
         requestExitCheck()
     }
 
@@ -2347,9 +2447,11 @@ class YggVpnService : VpnService() {
                     registered = refreshRegistration(current)
                 }
                 val status = try {
-                    node.checkExitProfiles(
-                        (current.exitProfiles.size * 3000 + 3000).toLong(),
-                    )
+                    // The health loop refreshes every configured profile, so
+                    // the profile page shows the state of the whole list. The
+                    // checks run in parallel with one budget each, so a silent
+                    // node cannot delay the answer of the active one.
+                    node.checkExitProfiles(EXIT_CHECK_MS)
                 } catch (t: Throwable) {
                     ConnectionLog.append("WARN", "exit health check failed: ${t.message}")
                     ""
@@ -2506,6 +2608,9 @@ class YggVpnService : VpnService() {
                 // failure; a second one in a row is a real problem.
                 if (reason.contains("operation aborted") && !exitAbortedOnce) {
                     exitAbortedOnce = true
+                    // The verdict of this poll is not the state of the exit:
+                    // the card must not keep "Unreachable" for the pause.
+                    resetExitVerdict()
                     ConnectionLog.append(
                         "DEBUG",
                         "the exit poll was aborted while dialling, rechecking instead of counting a failure",
@@ -2524,6 +2629,10 @@ class YggVpnService : VpnService() {
                 // recovery ladder over a node that is already back.
                 val linkAge = supervisor?.pinnedLinkAgeMs() ?: -1L
                 if (linkAge in 0L until EXIT_LINK_FRESH_MS) {
+                    // A link that just came up is handshaking: the failed poll
+                    // proves nothing, and the card must not read "Degraded"
+                    // while the fresh link is still settling.
+                    resetExitVerdict()
                     ConnectionLog.append(
                         "DEBUG",
                         "the exit link is ${linkAge}ms old, rechecking the health instead of counting a failure",
