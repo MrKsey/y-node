@@ -78,6 +78,7 @@ func (ps *peers) addPeer(key publicKey, conn net.Conn, prio uint8) (*peer, error
 		p.order = ps.order
 		ps.order++
 		ps.peers[p.key][p] = struct{}{}
+		livePeers.Store(p, struct{}{})
 	})
 	return p, err
 }
@@ -96,6 +97,7 @@ func (ps *peers) removePeer(p *peer) error {
 			}
 		}
 	})
+	livePeers.Delete(p)
 	return err
 }
 
@@ -120,8 +122,47 @@ type peerMonitor struct {
 	phony.Inbox
 	peer           *peer
 	keepAliveTimer *time.Timer
-	pDelay         time.Duration
-	deadlined      bool
+	// periodicTimer sends a keepalive every peerKeepAliveInterval, whether or
+	// not the link carried traffic. It is nil while the interval is zero.
+	periodicTimer *time.Timer
+	pDelay        time.Duration
+	deadlined     bool
+}
+
+// restartPeriodic rearms the periodic keepalive with the current interval. It
+// runs in the monitor actor.
+func (m *peerMonitor) restartPeriodic() {
+	if m.periodicTimer != nil {
+		m.periodicTimer.Stop()
+		m.periodicTimer = nil
+	}
+	select {
+	case <-m.peer.done:
+		return
+	default:
+	}
+	d := PeerKeepAliveInterval()
+	if d <= 0 {
+		return
+	}
+	m.periodicTimer = time.AfterFunc(d, m.periodic)
+}
+
+// periodic sends one keepalive and schedules the next one. A link that carried
+// real traffic does not need it, but two bytes are cheaper than tracking the
+// last write of every link.
+func (m *peerMonitor) periodic() {
+	m.Act(nil, func() {
+		select {
+		case <-m.peer.done:
+			return
+		default:
+		}
+		m.peer.writer.Act(m, func() {
+			m.peer.writer._write([]byte{0x01, byte(wireKeepAlive)}, wireKeepAlive)
+		})
+		m.restartPeriodic()
+	})
 }
 
 func (m *peerMonitor) keepAlive() {
@@ -237,9 +278,18 @@ func (p *peer) handler() error {
 			p.monitor.keepAliveTimer.Stop()
 			p.monitor.keepAliveTimer = nil
 		}
+		if p.monitor.periodicTimer != nil {
+			p.monitor.periodicTimer.Stop()
+			p.monitor.periodicTimer = nil
+		}
 	})
 	defer close(p.done)
 	p.conn.SetDeadline(time.Time{})
+	// The periodic keepalive starts with the link: an idle NAT mapping dies in
+	// tens of seconds, and the protocol alone only answers the other side.
+	p.monitor.Act(nil, func() {
+		p.monitor.restartPeriodic()
+	})
 	// Add peer to the router, to kick off protocol exchanges
 	p.peers.core.router.addPeer(p, p)
 	// Now allocate buffers and start reading / handling packets...

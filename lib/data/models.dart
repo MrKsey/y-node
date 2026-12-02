@@ -1120,6 +1120,7 @@ class AppSettings {
     this.autoReplace = false,
     this.deadPeerTimeoutSec = 90,
     this.healthCheckSec = 30,
+    this.keepAliveSec = 0,
     this.dnsMode = DnsMode.yggdrasil,
     this.dnsServers = const ['308:84:68:55::', '308:25:40:bd::'],
     this.mtu = 1280,
@@ -1153,6 +1154,10 @@ class AppSettings {
   final bool autoReplace;
   final int deadPeerTimeoutSec;
   final int healthCheckSec;
+
+  /// Seconds between keepalive frames on an idle peer link. Zero turns them
+  /// off: the link then only answers the keepalives of the other side.
+  final int keepAliveSec;
   final String dnsMode;
   final List<String> dnsServers;
   final int mtu;
@@ -1273,6 +1278,7 @@ class AppSettings {
     autoReplace: (json['autoReplace'] as bool?) ?? false,
     deadPeerTimeoutSec: (json['deadPeerTimeoutSec'] as num?)?.toInt() ?? 90,
     healthCheckSec: (json['healthCheckSec'] as num?)?.toInt() ?? 30,
+    keepAliveSec: (json['keepAliveSec'] as num?)?.toInt() ?? 0,
     dnsMode: (json['dnsMode'] as String?) ?? DnsMode.yggdrasil,
     dnsServers: _dnsListFrom(json),
     mtu: (json['mtu'] as num?)?.toInt() ?? 1280,
@@ -1315,6 +1321,7 @@ class AppSettings {
     'autoReplace': autoReplace,
     'deadPeerTimeoutSec': deadPeerTimeoutSec,
     'healthCheckSec': healthCheckSec,
+    'keepAliveSec': keepAliveSec,
     'dnsMode': dnsMode,
     'dnsServers': dnsServers,
     'mtu': mtu,
@@ -1349,6 +1356,7 @@ class AppSettings {
     bool? autoReplace,
     int? deadPeerTimeoutSec,
     int? healthCheckSec,
+    int? keepAliveSec,
     String? dnsMode,
     List<String>? dnsServers,
     int? mtu,
@@ -1381,6 +1389,7 @@ class AppSettings {
     autoReplace: autoReplace ?? this.autoReplace,
     deadPeerTimeoutSec: deadPeerTimeoutSec ?? this.deadPeerTimeoutSec,
     healthCheckSec: healthCheckSec ?? this.healthCheckSec,
+    keepAliveSec: keepAliveSec ?? this.keepAliveSec,
     dnsMode: dnsMode ?? this.dnsMode,
     dnsServers: dnsServers ?? this.dnsServers,
     mtu: mtu ?? this.mtu,

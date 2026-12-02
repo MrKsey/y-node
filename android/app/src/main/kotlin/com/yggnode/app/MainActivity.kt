@@ -519,7 +519,11 @@ class MainActivity : FlutterActivity() {
                 val value = call.argument<String>("value") ?: ""
                 prefs.putString(key, value)
                 if (key == Prefs.KEY_SETTINGS) {
-                    ConnectionLog.enabled = prefs.settings().logging
+                    val settings = prefs.settings()
+                    ConnectionLog.enabled = settings.logging
+                    // The interval reaches the links of a running node at once;
+                    // a stopped node reads it from the start configuration.
+                    YggVpnService.setKeepAlive(settings.keepAliveSec)
                 }
                 result.success(null)
             }

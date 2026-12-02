@@ -542,6 +542,13 @@ class L10n {
     'healthCheck': 'Check interval',
     'healthCheckHint':
         'How often the peer list and the latency are re-read from the node',
+    'keepAlive': 'Keepalive',
+    'keepAliveHint':
+        'A frame sent over an idle link so the carrier NAT keeps the mapping. '
+        'Without it a silent link is dropped after about a minute and the '
+        'tunnel reconnects. 25 seconds is the recommended value; 0 turns the '
+        'frames off.',
+    'keepAliveOff': 'Off',
     'sectionStartup': 'Startup',
     'connectOnLaunch': 'Connect on launch',
     'connectOnLaunchHint': 'Turn the tunnel on when the app opens',

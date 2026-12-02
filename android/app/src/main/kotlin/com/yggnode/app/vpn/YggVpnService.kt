@@ -224,6 +224,15 @@ class YggVpnService : VpnService() {
             service.supervisor?.applyPool(pool)
         }
 
+        /**
+         * Applies the keepalive interval to a node that is already running.
+         * The settings page saves the value first; a node that is not up reads
+         * it from the start configuration instead.
+         */
+        fun setKeepAlive(seconds: Int) {
+            instance?.applyKeepAlive(seconds)
+        }
+
         /** Re-reads the live peer state right away, for the Refresh button. */
         fun refreshPeers() {
             instance?.supervisor?.requestCheck()
@@ -509,6 +518,12 @@ class YggVpnService : VpnService() {
                 // out until the next alarm slot, and a socket that was reset a
                 // second ago keeps the tunnel down for minutes.
                 mainHandler.post { keepCpuForRedial() }
+            }
+            // A redialled link has a fresh path, and the UDP association of the
+            // exit may have died with the old one. Warming it here keeps the
+            // first DNS query after a reconnect inside its budget.
+            if (message.startsWith("Connected outbound")) {
+                worker.execute { node.warmExit() }
             }
         }
     }
@@ -973,12 +988,29 @@ class YggVpnService : VpnService() {
         ConnectionLog.append("SERVICE", "tunnel established")
     }
 
+    /**
+     * Changes the keepalive interval of the running node. ironwood rearms the
+     * timer of every live link, so the tunnel keeps its session and its exit
+     * registration; a value of zero turns the periodic frames off.
+     */
+    private fun applyKeepAlive(seconds: Int) {
+        if (!nodeStarted) return
+        worker.execute {
+            try {
+                node.setKeepAlive(seconds.toLong())
+            } catch (t: Throwable) {
+                ConnectionLog.append("WARN", "keepalive was not applied: ${t.message}")
+            }
+        }
+    }
+
     private fun startNode(identity: Identity, peers: List<PeerEntry>): Boolean {
         return try {
             val cfg = buildString {
                 append('{')
                 append("\"privateKey\":\"").append(identity.privateKey).append("\",")
                 append("\"mtu\":").append(settings.mtu).append(',')
+                append("\"keepAlive\":").append(settings.keepAliveSec).append(',')
                 // The handshake clock keeps its last value here, so a clock
                 // that moves backwards cannot make the node invisible to its
                 // peers after the process is restarted.

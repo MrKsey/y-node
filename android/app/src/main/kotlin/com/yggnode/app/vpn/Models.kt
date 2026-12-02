@@ -162,6 +162,9 @@ data class Settings(
     val autoReplace: Boolean = true,
     val deadPeerTimeoutSec: Int = 90,
     val healthCheckSec: Int = 30,
+    /** Seconds between keepalive frames on an idle peer link. Zero disables
+     *  them: the link then only answers the keepalives of the other side. */
+    val keepAliveSec: Int = 0,
     val dnsMode: String = DNS_YGGDRASIL,
     val dnsServers: List<String> = DEFAULT_DNS,
     val mtu: Int = 1280,
@@ -242,6 +245,7 @@ data class Settings(
         put("autoReplace", autoReplace)
         put("deadPeerTimeoutSec", deadPeerTimeoutSec)
         put("healthCheckSec", healthCheckSec)
+        put("keepAliveSec", keepAliveSec)
         put("dnsMode", dnsMode)
         put("dnsServers", JSONArray(dnsServers))
         put("mtu", mtu)
@@ -294,6 +298,8 @@ data class Settings(
                     autoReplace = o.optBoolean("autoReplace", d.autoReplace),
                     deadPeerTimeoutSec = if (oldDefaults) 90 else deadRaw,
                     healthCheckSec = if (oldDefaults) 30 else healthRaw,
+                    keepAliveSec = o.optInt("keepAliveSec", d.keepAliveSec)
+                        .coerceIn(0, 300),
                     dnsMode = o.optString("dnsMode", d.dnsMode),
                     dnsServers = o.optJSONArray("dnsServers")?.let { arr ->
                         buildList { for (i in 0 until arr.length()) add(arr.optString(i)) }

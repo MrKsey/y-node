@@ -94,6 +94,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onChanged: (value) =>
                     save(settings.copyWith(healthCheckSec: value.round())),
               ),
+              _SliderTile(
+                label: l10n.t('keepAlive'),
+                hint: l10n.t('keepAliveHint'),
+                value: settings.keepAliveSec.toDouble(),
+                min: 0,
+                max: 300,
+                divisions: 60,
+                display: settings.keepAliveSec == 0
+                    ? l10n.t('keepAliveOff')
+                    : '${settings.keepAliveSec} ${l10n.t('seconds')}',
+                onChanged: (value) =>
+                    save(settings.copyWith(keepAliveSec: value.round())),
+              ),
             ],
           ),
           SectionCard(

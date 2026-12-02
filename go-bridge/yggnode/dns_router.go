@@ -434,10 +434,10 @@ func (r *dnsRouter) queryExit(ctx context.Context, server string, query []byte) 
 			return r.exit.DialContext(ctx, "udp", address)
 		}, address, query)
 		udpCancel()
-		switch {
-		case err != nil:
-			r.log.emit("debug", "dns: exit UDP resolver %s: %v", server, err)
-		case len(response) >= 12 && binary.BigEndian.Uint16(response[2:4])&0x0200 == 0:
+		// A failed datagram is not logged here: every resolver of the group is
+		// asked in parallel, and one line per resolver per query buried the
+		// single line the race writes when the whole group fails.
+		if err == nil && len(response) >= 12 && binary.BigEndian.Uint16(response[2:4])&0x0200 == 0 {
 			return response, nil
 		}
 		// A truncated answer, or no datagram at all: the same query goes over

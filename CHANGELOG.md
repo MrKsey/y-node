@@ -4,6 +4,17 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.54] — 2026-12-02
+
+### Added
+
+- **An idle link keeps its NAT mapping with a keepalive.** A carrier NAT forgets a silent mapping in tens of seconds, so the next packet from the server was dropped and the link reported a reset every 35-55 seconds; Settings → Connection now has a keepalive slider (0, 5-300 seconds, 25 recommended) that sends one frame per interval on every link, and a change reaches a running tunnel at once.
+- **The UDP relay is warmed after a reconnect.** A redialled link has a fresh path and the exit association of the old one may be gone, so the first DNS query after a reconnect paid for two dials and a handshake; the association is opened as soon as a link comes back.
+
+### Changed
+
+- **One DNS line per failed query instead of two.** The datagram attempt of each exit resolver wrote its own debug line, so a group of two resolvers buried the single line of the race; the failure is now reported once per query.
+
 ## [1.5.53] — 2026-12-02
 
 ### Fixed

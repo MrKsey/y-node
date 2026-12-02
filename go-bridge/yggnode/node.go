@@ -26,6 +26,8 @@ import (
 	"github.com/yggdrasil-network/yggdrasil-go/src/core"
 	"github.com/yggdrasil-network/yggdrasil-go/src/ipv6rwc"
 	"github.com/yggdrasil-network/yggdrasil-go/src/version"
+
+	iwn "github.com/Arceliar/ironwood/network"
 )
 
 // Logger receives the log lines produced by the node. Android passes an
@@ -159,6 +161,10 @@ type startConfig struct {
 	PrivateKey string   `json:"privateKey"`
 	Peers      []string `json:"peers"`
 	MTU        int      `json:"mtu"`
+	// KeepAlive is the interval in seconds between keepalive frames on an idle
+	// peer link. Zero keeps the upstream behaviour: the link only answers the
+	// keepalives of the other side.
+	KeepAlive int `json:"keepAlive"`
 	// DataDir is the app's private directory. The handshake clock keeps its
 	// last issued value there, so a clock that moves backwards cannot make the
 	// node invisible to its peers after a restart.
@@ -286,6 +292,13 @@ func (n *Node) Start(cfgJSON string) error {
 			return !yggRange.Contains(ip)
 		}),
 	}
+
+	// A link that stays silent is forgotten by the NAT of a mobile carrier in
+	// tens of seconds: the mapping expires, the next packet is dropped, and the
+	// link reports a reset. The core does not pass options down to the network
+	// layer of ironwood, so the interval is set there directly. A zero value
+	// resets the previous interval of a stopped node.
+	iwn.SetPeerKeepAliveInterval(time.Duration(sc.KeepAlive) * time.Second)
 
 	c, err := core.New(nc.Certificate, n.logger, opts...)
 	if err != nil {
@@ -416,6 +429,16 @@ func (n *Node) IsRunning() bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.running
+}
+
+// SetKeepAlive changes the interval between keepalive frames on an idle peer
+// link, in seconds. Zero disables it. The change reaches the links that are
+// already up, so a running tunnel does not have to be rebuilt.
+func (n *Node) SetKeepAlive(seconds int) {
+	if seconds < 0 {
+		seconds = 0
+	}
+	iwn.SetPeerKeepAliveInterval(time.Duration(seconds) * time.Second)
 }
 
 // Send hands one fully formed IPv6 packet to the network.
