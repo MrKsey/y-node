@@ -106,6 +106,15 @@ class YggVpnService : VpnService() {
          *  screen-off drop closes every public link at once. */
         private const val DROP_DETAILS_GAP_MS = 1_000L
 
+        /** How often a packet of the data path may nudge the exit health loop
+         *  while the screen is off. The profile state is a local read, and the
+         *  alarm slot in Doze can be half an hour away. */
+        private const val EXIT_NUDGE_MS = 10_000L
+
+        /** How long a tunnel must be up before a lost exit path is treated as
+         *  an outage. The first moments after a connect are a warm-up. */
+        private const val EXIT_PATH_SETTLE_MS = 30_000L
+
         /** Wait between the steps of the exit recovery ladder. Each step is
          *  followed by one fresh health poll: a link that was just dialled has
          *  to be given a moment to handshake before the next step is blamed. */
@@ -592,6 +601,9 @@ class YggVpnService : VpnService() {
     /** When the drop context was last written, elapsed-realtime millis. */
     @Volatile
     private var lastDropDetailsAt = 0L
+
+    /** When the data path last nudged the exit health loop, elapsed millis. */
+    private var lastExitNudgeAt = 0L
 
     /** True while a background pool refill is running on the worker. */
     @Volatile
@@ -1123,6 +1135,7 @@ class YggVpnService : VpnService() {
             onPoolEmpty = {
                 poolWorker.execute { refillPoolFromCache() }
             },
+            onBeforePeerDrop = { logLinkDrop() },
         ).also {
             it.start(peers, prefs.pool())
             // A connect started from the panel can run with the screen already
@@ -1590,15 +1603,26 @@ class YggVpnService : VpnService() {
             // sleep the radio itself may take a while to come back.
             supervisor?.restartWakeWarmUp()
             restartLinksAfterSleep(offAt)
+            // The alarm slot may be hours away in Doze, and the probe above
+            // only proves that one request came back. A fresh health poll now
+            // makes a lost exit path visible on this wake: with the screen off
+            // the loop would otherwise wait for its next slot.
+            if (prefs.settings().exitActive()) requestExitCheck()
         }
         if (interactive) {
             cancelWakeAlarm()
             mainHandler.removeCallbacks(releaseWakeLockRunnable)
             releaseWakeLock()
         } else if (isActive) {
-            // No alarm at all without a tunnel or with auto replace off: the
-            // idle app must not wake the phone for work it does not do.
-            if (prefs.settings().autoReplace) scheduleWakeAlarm() else cancelWakeAlarm()
+            // No alarm at all without a tunnel: the idle app must not wake the
+            // phone for work it does not do. An exit profile keeps the slot
+            // alive even with "auto replace" off: its health is what the alarm
+            // is for as well.
+            if (prefs.settings().autoReplace || prefs.settings().exitActive()) {
+                scheduleWakeAlarm()
+            } else {
+                cancelWakeAlarm()
+            }
             releaseWakeLock()
         }
         // The supervisor checks much less often while the screen is off, and
@@ -1948,8 +1972,9 @@ class YggVpnService : VpnService() {
 
     private fun noteDataActivity(bytes: Int) {
         if (screenInteractive) return
-        bytesSinceRenew += bytes
         val now = SystemClock.elapsedRealtime()
+        nudgeExitHealth(now)
+        bytesSinceRenew += bytes
         if (now - lastActivityAt < DATA_ACTIVITY_REFRESH_MS) return
         if (bytesSinceRenew < DATA_ACTIVITY_MIN_BYTES) return
         bytesSinceRenew = 0
@@ -1957,6 +1982,50 @@ class YggVpnService : VpnService() {
         acquireWakeLock()
         mainHandler.removeCallbacks(releaseWakeLockRunnable)
         mainHandler.postDelayed(releaseWakeLockRunnable, DATA_ACTIVITY_WAKE_LOCK_MS)
+    }
+
+    /**
+     * Wakes the exit health loop while the screen is off and traffic flows.
+     *
+     * The alarm is the only timer in Doze, and some vendor builds fire it far
+     * less often than the five-minute slot. A dead exit path then stays
+     * unnoticed for half an hour while the apps quietly fall back to the direct
+     * connection. A packet has already woken the CPU, and the profile state is
+     * a local read of the bridge, so the loop is asked to look now instead of
+     * waiting for the next slot.
+     */
+    private fun nudgeExitHealth(now: Long) {
+        if (!isActive || stopping) return
+        if (now - lastExitNudgeAt < EXIT_NUDGE_MS) return
+        lastExitNudgeAt = now
+        val raw = try {
+            node.exitStatusJSON
+        } catch (_: Throwable) {
+            return
+        }
+        if (activeExitState(raw) == "unreachable") requestExitCheck()
+    }
+
+    /** The state of the active exit profile in a status JSON, or an empty string. */
+    private fun activeExitState(raw: String): String {
+        if (raw.isBlank()) return ""
+        return try {
+            val status = JSONObject(raw)
+            val profiles = status.optJSONArray("profiles") ?: return ""
+            val activeId = status.optString("activeId")
+            var active: JSONObject? = null
+            for (i in 0 until profiles.length()) {
+                val item = profiles.optJSONObject(i) ?: continue
+                if (active == null) active = item
+                if (activeId.isNotEmpty() && item.optString("id") == activeId) {
+                    active = item
+                    break
+                }
+            }
+            active?.optString("state").orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     private fun acquireWakeLock() {
@@ -1990,9 +2059,11 @@ class YggVpnService : VpnService() {
         // peer that died silently and swap it while the phone sleeps. The data
         // path never waits for it — a packet wakes the CPU by itself — and the
         // UI is refreshed from `onUiShown` the moment the window comes back.
-        // Without a tunnel or with auto replace off there is nothing to do in
-        // the background, so no alarm is scheduled at all.
-        if (!isActive || !prefs.settings().autoReplace) {
+        // Without a tunnel there is nothing to do in the background. With an
+        // exit profile the alarm also covers its health: the fallback to the
+        // direct connection must not stay unnoticed for hours just because
+        // "auto replace" is off.
+        if (!isActive || (!prefs.settings().autoReplace && !prefs.settings().exitActive())) {
             cancelWakeAlarm()
             return
         }
@@ -2074,7 +2145,9 @@ class YggVpnService : VpnService() {
         // real state before deciding what this slot is for. A screen that is
         // already back runs the whole wake path, this call included.
         screenMonitor?.refresh()
-        if (!screenInteractive && isActive && prefs.settings().autoReplace) {
+        if (!screenInteractive && isActive &&
+            (prefs.settings().autoReplace || prefs.settings().exitActive())
+        ) {
             prefs.noteWakeUp()
             acquireWakeLock()
             mainHandler.removeCallbacks(releaseWakeLockRunnable)
@@ -2338,6 +2411,7 @@ class YggVpnService : VpnService() {
             // "denied" means the exit answered and refused this client: its
             // link is fine, so recreating it would only cost a handshake.
             "unreachable" -> {
+                var core = ""
                 if (exitUnreachableCount == 0) {
                     // One line per outage with every link and its overlay
                     // state: the next report then shows whether the exit link
@@ -2353,7 +2427,7 @@ class YggVpnService : VpnService() {
                     // The core's own view: a link that stopped receiving, a
                     // session that stopped receiving, or a core that stopped
                     // answering at all are three different failures.
-                    val core = coreStats(exitAddress)
+                    core = coreStats(exitAddress)
                     ConnectionLog.append("WARN", core)
                     // The state query is local: it needs no network, so a
                     // timeout means the actors of the core itself stopped
@@ -2381,13 +2455,21 @@ class YggVpnService : VpnService() {
                     }
                 }
                 exitUnreachableCount++
+                // A lost path is not a hiccup: the core says there is no route
+                // to the exit at all, and the next poll may be half an hour
+                // away with the screen off. The first such poll goes straight
+                // to the link restart instead of waiting for a second one.
+                val now = SystemClock.elapsedRealtime()
+                val pathLost = now - lastEstablishedAt > EXIT_PATH_SETTLE_MS &&
+                    (core.contains("paths 0") || core.contains("sessions 0"))
                 // The first step waits for a second failed poll, because one can
                 // be a hiccup. After a step has run, a single silent poll is
                 // enough: that poll was already given the stage pause.
-                if (exitHealStage == 0 && exitUnreachableCount < EXIT_UNREACHABLE_BEFORE_RESTART) {
+                if (exitHealStage == 0 && exitUnreachableCount < EXIT_UNREACHABLE_BEFORE_RESTART &&
+                    !pathLost
+                ) {
                     return
                 }
-                val now = SystemClock.elapsedRealtime()
                 if (now < nextExitLinkRestartAt) return
                 exitUnreachableCount = 0
                 when (exitHealStage) {
@@ -2661,6 +2743,22 @@ class YggVpnService : VpnService() {
             "session down"
         }
         return "$screen, $network, $doze, $save, $session; links: ${linkList()}"
+    }
+
+    /**
+     * Writes the drop line while the links are still in the core's table.
+     *
+     * The "exit node only" mode removes the public peers from the core, and the
+     * disconnect report arrives after that: a snapshot taken there finds no
+     * links at all and loses the uptime and counters of the ones that just went.
+     * This call runs on the supervisor's own thread, so the read may block it
+     * without holding up the core.
+     */
+    private fun logLinkDrop() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastDropDetailsAt <= DROP_DETAILS_GAP_MS) return
+        lastDropDetailsAt = now
+        ConnectionLog.append("INFO", "link drop: ${linkDropDetails()}")
     }
 
     /** Every configured link with its uptime and counters, for a drop line. */

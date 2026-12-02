@@ -4,6 +4,17 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.51] — 2026-12-02
+
+### Fixed
+
+- **A dead exit path is noticed while the screen is off.** The alarm is the only timer in Doze and some vendor builds fire it rarely, so the apps could fall back to the direct connection for half an hour; a packet of the data path now asks the health loop for a look when the bridge has already marked the exit unreachable.
+- **A lost path is healed on the first poll.** A core that reports no exit path or no exit session has no route to the exit at all, so the recovery ladder no longer waits for a second silent poll.
+- **A timed-out status call no longer skips the SOCKS probe.** The probe ran on the context that had just expired with the status request, so it always failed and every timeout marked the exit unreachable even when its data path was alive.
+- **The drop line names the links that are about to go.** The "exit node only" mode removed the public peers before the disconnect report was written, and the snapshot found no links at all; it is now taken before the removal.
+- **The wake alarm keeps the exit health alive with "auto replace" off.** An exit profile now schedules the background slot on its own, so its health is checked without the peer replacement being enabled.
+- **A wake checks the exit right away.** After a long sleep the health loop is asked for a fresh poll instead of waiting for its next slot, which can be hours away in Doze.
+
 ## [1.5.50] — 2026-12-01
 
 ### Fixed

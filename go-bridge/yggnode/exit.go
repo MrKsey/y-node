@@ -72,6 +72,12 @@ const (
 	// 429 on /v1/token. The exit allows five issues per ten minutes; retrying
 	// sooner only keeps the window full.
 	tokenRetryBackoff = 2 * time.Minute
+
+	// exitProbeTimeout is the budget of the SOCKS greeting that follows a
+	// failed status call. The status call runs on the caller's context, which
+	// has just expired; the probe needs its own short one or every dial fails
+	// before the socket is opened.
+	exitProbeTimeout = 3 * time.Second
 )
 
 type profileHealth struct {
@@ -1653,8 +1659,15 @@ func (m *exitManager) probeSOCKS(ctx context.Context, profile ExitProfile) (time
 // calling the exit unreachable it asks the SOCKS port: a plain proxy has no
 // /v1/status, and its card must not claim the exit is down while the traffic
 // flows through it.
-func (m *exitManager) markUnavailable(ctx context.Context, profile ExitProfile, apiErr error) error {
-	if latency, err := m.probeSOCKS(ctx, profile); err == nil {
+//
+// The probe runs on its own short budget: the caller's context has just expired
+// with the status request, and a dial on a dead context fails before the socket
+// is even opened. That made every timed-out status call report the exit
+// unreachable without ever asking its data path.
+func (m *exitManager) markUnavailable(profile ExitProfile, apiErr error) error {
+	probeCtx, cancel := context.WithTimeout(context.Background(), exitProbeTimeout)
+	defer cancel()
+	if latency, err := m.probeSOCKS(probeCtx, profile); err == nil {
 		m.markProxy(profile.ID, latency)
 		return nil
 	}
@@ -1671,19 +1684,19 @@ func (m *exitManager) checkProfile(ctx context.Context, profile ExitProfile) err
 	for attempt := 0; ; attempt++ {
 		code, raw, err := m.apiCall(ctx, profile, http.MethodGet, "/v1/status", nil, token)
 		if err != nil {
-			return m.markUnavailable(ctx, profile, fmt.Errorf("status API: %w", err))
+			return m.markUnavailable(profile, fmt.Errorf("status API: %w", err))
 		}
 		if code != http.StatusOK {
 			var failure struct {
 				Error string `json:"error"`
 			}
 			_ = json.Unmarshal(raw, &failure)
-			return m.markUnavailable(ctx, profile,
+			return m.markUnavailable(profile,
 				fmt.Errorf("status API returned status %d (%s)", code, failure.Error))
 		}
 		var payload exitAPIStatus
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return m.markUnavailable(ctx, profile, fmt.Errorf("status API: %w", err))
+			return m.markUnavailable(profile, fmt.Errorf("status API: %w", err))
 		}
 		// A pre-1.3 exit sends no auth fields and always sends the full
 		// status, so a missing mode must not be read as "refused".

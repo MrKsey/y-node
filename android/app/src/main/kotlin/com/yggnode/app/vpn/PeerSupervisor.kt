@@ -28,6 +28,10 @@ class PeerSupervisor(
      *  in. The service then probes the cached catalogue and refills the pool,
      *  so a tunnel left alone overnight can recover without the app. */
     private val onPoolEmpty: () -> Unit = {},
+    /** Called right before the "exit node only" mode removes the public peers.
+     *  The drop line has to describe the links that are about to go: the core
+     *  has already forgotten them by the time it reports the disconnect. */
+    private val onBeforePeerDrop: () -> Unit = {},
 ) {
     private data class Runtime(
         val uri: String,
@@ -183,6 +187,10 @@ class PeerSupervisor(
                 }
                 val drop = active.filter { !it.pinned }
                 if (drop.isEmpty()) return false
+                // The links are still in the core's table: one line here keeps
+                // their uptime and counters, which the disconnect report can no
+                // longer describe once the peers are gone.
+                onBeforePeerDrop()
                 // A restore the node refused may still be pending here. The
                 // list is merged instead of cleared so the screen going off
                 // again does not lose those peers for good.
