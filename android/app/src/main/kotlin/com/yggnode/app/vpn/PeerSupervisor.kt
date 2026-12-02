@@ -39,6 +39,7 @@ class PeerSupervisor(
         val latencyMs: Double,
         val lastError: String,
         val lastErrorUnix: Long,
+        val uptimeMs: Long,
     )
 
     private val lock = Any()
@@ -598,6 +599,32 @@ class PeerSupervisor(
 
     fun currentPeers(): List<PeerEntry> = synchronized(lock) { active.toList() }
 
+    /**
+     * The age of the youngest pinned link that is up, or -1 when none is up.
+     *
+     * The exit health poll goes through the pinned link, so a poll that fails
+     * right after its redial says nothing about the exit: the request raced
+     * the handshake. The caller repeats the poll instead of counting a
+     * failure over a node that is already back.
+     */
+    fun pinnedLinkAgeMs(): Long {
+        val pinned = synchronized(lock) { active.filter { it.pinned }.map { it.uri } }
+        if (pinned.isEmpty()) return -1L
+        val runtime = try {
+            parse(node.peersJSON)
+        } catch (_: Throwable) {
+            return -1L
+        }
+        var youngest = -1L
+        for (state in runtime) {
+            if (!state.up) continue
+            val mine = pinned.any { it == state.uri || peerKey(it) == peerKey(state.uri) }
+            if (!mine) continue
+            if (youngest < 0 || state.uptimeMs < youngest) youngest = state.uptimeMs
+        }
+        return youngest
+    }
+
     private fun loop() {
         while (running) {
             checkRequested = false
@@ -951,6 +978,7 @@ class PeerSupervisor(
                             latencyMs = o.optDouble("latencyMs", 0.0),
                             lastError = o.optString("lastError"),
                             lastErrorUnix = o.optLong("lastErrorUnix", 0L),
+                            uptimeMs = (o.optDouble("uptimeSeconds", 0.0) * 1000.0).toLong(),
                         ),
                     )
                 }

@@ -4,6 +4,14 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.52] — 2026-12-02
+
+### Fixed
+
+- **A link that dies with the screen off is redialled at once.** The core redials a persistent link on its own, but a parked radio timed every attempt out and the tunnel waited minutes for the next alarm slot; a drop now keeps the CPU up for ten seconds so the redial can run.
+- **A failed exit poll no longer blames a link that just came up.** The status request ran while the redialled link was still handshaking, so a healthy exit was called unreachable and the recovery ladder started over it; the poll is now repeated instead.
+- **The drop line keeps the counters of a link the core has just recreated.** A reconnecting link reports zero bytes and zero uptime, and the line read as if it had never carried anything; the last seen counters are shown next to it.
+
 ## [1.5.51] — 2026-12-02
 
 ### Fixed

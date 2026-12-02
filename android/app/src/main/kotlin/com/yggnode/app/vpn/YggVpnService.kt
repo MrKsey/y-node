@@ -115,6 +115,15 @@ class YggVpnService : VpnService() {
          *  an outage. The first moments after a connect are a warm-up. */
         private const val EXIT_PATH_SETTLE_MS = 30_000L
 
+        /** A failed exit poll that ran while its link was younger than this
+         *  proves nothing: the status request raced the handshake of a fresh
+         *  redial. The verdict is dropped and the poll is repeated instead. */
+        private const val EXIT_LINK_FRESH_MS = 10_000L
+
+        /** How soon that repeated poll runs. The link is up by then, and the
+         *  next regular slot may be five minutes away with the screen off. */
+        private const val EXIT_FRESH_RECHECK_MS = 15_000L
+
         /** Wait between the steps of the exit recovery ladder. Each step is
          *  followed by one fresh health poll: a link that was just dialled has
          *  to be given a moment to handshake before the next step is blamed. */
@@ -151,6 +160,16 @@ class YggVpnService : VpnService() {
          *  covered, and a long tail is pure battery. */
         private const val DATA_ACTIVITY_WAKE_LOCK_MS = 3_000L
         private const val DATA_ACTIVITY_MIN_BYTES = 16 * 1024
+
+        /** How long the CPU is kept up after a link died with the screen off.
+         *  The core redials the link itself, but a parked radio times every
+         *  attempt out and the tunnel waits for the next alarm slot. */
+        private const val REDIAL_WAKE_LOCK_MS = 10_000L
+
+        /** Minimum gap between two such wake locks. Every link of a sleeping
+         *  radio dies at once, and the first drop already wakes the CPU for
+         *  the whole burst. */
+        private const val REDIAL_WAKE_GAP_MS = 30_000L
 
         /** How often the figures in the panel are refreshed while the window is
          *  hidden. The screen is on, so the notification is visible, and a
@@ -483,6 +502,11 @@ class YggVpnService : VpnService() {
                         ConnectionLog.append("INFO", "link drop: ${linkDropDetails()}")
                     }
                 }
+                // The redial that follows a drop has to run while the radio is
+                // awake. With the screen off the core's dials otherwise time
+                // out until the next alarm slot, and a socket that was reset a
+                // second ago keeps the tunnel down for minutes.
+                mainHandler.post { keepCpuForRedial() }
             }
         }
     }
@@ -601,6 +625,9 @@ class YggVpnService : VpnService() {
     /** When the drop context was last written, elapsed-realtime millis. */
     @Volatile
     private var lastDropDetailsAt = 0L
+
+    /** When the CPU was last kept up for a redial after a link died. */
+    private var lastRedialWakeAt = 0L
 
     /** When the data path last nudged the exit health loop, elapsed millis. */
     private var lastExitNudgeAt = 0L
@@ -2006,6 +2033,26 @@ class YggVpnService : VpnService() {
         if (activeExitState(raw) == "unreachable") requestExitCheck()
     }
 
+    /**
+     * Keeps the CPU up for a moment after a link died with the screen off.
+     *
+     * The core redials a persistent link on its own, but in Doze the radio is
+     * parked: every attempt times out and the link only comes back on the next
+     * alarm slot. The drop itself is reason enough to wake the CPU, and one
+     * lock covers the whole burst, because every link of a sleeping radio dies
+     * at once. No traffic is added: the redial is the core's own, this only
+     * lets it run.
+     */
+    private fun keepCpuForRedial() {
+        if (screenInteractive || !isActive || stopping) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRedialWakeAt < REDIAL_WAKE_GAP_MS) return
+        lastRedialWakeAt = now
+        acquireWakeLock()
+        mainHandler.removeCallbacks(releaseWakeLockRunnable)
+        mainHandler.postDelayed(releaseWakeLockRunnable, REDIAL_WAKE_LOCK_MS)
+    }
+
     /** The state of the active exit profile in a status JSON, or an empty string. */
     private fun activeExitState(raw: String): String {
         if (raw.isBlank()) return ""
@@ -2411,6 +2458,23 @@ class YggVpnService : VpnService() {
             // "denied" means the exit answered and refused this client: its
             // link is fine, so recreating it would only cost a handshake.
             "unreachable" -> {
+                // A poll that ran while the exit link was still handshaking
+                // proves nothing: the status request needs that link, and the
+                // link came up a moment ago. The verdict is dropped and the
+                // poll repeated after the handshake instead of starting the
+                // recovery ladder over a node that is already back.
+                val linkAge = supervisor?.pinnedLinkAgeMs() ?: -1L
+                if (linkAge in 0L until EXIT_LINK_FRESH_MS) {
+                    ConnectionLog.append(
+                        "DEBUG",
+                        "the exit link is ${linkAge}ms old, rechecking the health instead of counting a failure",
+                    )
+                    mainHandler.postDelayed(
+                        { if (isActive && !stopping) requestExitCheck() },
+                        EXIT_FRESH_RECHECK_MS,
+                    )
+                    return
+                }
                 var core = ""
                 if (exitUnreachableCount == 0) {
                     // One line per outage with every link and its overlay
@@ -2774,6 +2838,11 @@ class YggVpnService : VpnService() {
             ""
         }.ifBlank { lastPeersJson }
         if (raw.isBlank()) return "none"
+        // A link that was just dropped is recreated with zero counters, and
+        // the line would then say it never carried anything. The counters of
+        // the previous snapshot keep the description honest: they are labelled
+        // as the last ones seen, not as the ones of this socket.
+        val previous = previousLinkCounters()
         return try {
             val arr = JSONArray(raw)
             val parts = ArrayList<String>(arr.length())
@@ -2781,15 +2850,46 @@ class YggVpnService : VpnService() {
                 val peer = arr.optJSONObject(i) ?: continue
                 val uri = peer.optString("uri")
                 if (uri.isBlank()) continue
-                val state = if (peer.optBoolean("up")) "up" else "down"
+                val up = peer.optBoolean("up")
+                val state = if (up) "up" else "down"
                 val uptime = peer.optDouble("uptimeSeconds", 0.0).toLong()
-                val rx = formatBytes(peer.optLong("rxBytes"))
-                val tx = formatBytes(peer.optLong("txBytes"))
-                parts.add("$uri $state ${uptime}s rx $rx tx $tx")
+                val rxBytes = peer.optLong("rxBytes")
+                val txBytes = peer.optLong("txBytes")
+                val last = if (!up && rxBytes == 0L && txBytes == 0L) {
+                    previous[uri]?.let { " (last $it)" }.orEmpty()
+                } else {
+                    ""
+                }
+                parts.add(
+                    "$uri $state ${uptime}s rx ${formatBytes(rxBytes)} " +
+                        "tx ${formatBytes(txBytes)}$last",
+                )
             }
             if (parts.isEmpty()) "none" else parts.joinToString(", ")
         } catch (_: Exception) {
             "unreadable"
+        }
+    }
+
+    /** The byte counters of the previous peer snapshot, by URI. */
+    private fun previousLinkCounters(): Map<String, String> {
+        val raw = lastPeersJson
+        if (raw.isBlank()) return emptyMap()
+        return try {
+            val arr = JSONArray(raw)
+            val out = HashMap<String, String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val peer = arr.optJSONObject(i) ?: continue
+                val uri = peer.optString("uri")
+                if (uri.isBlank()) continue
+                val rx = peer.optLong("rxBytes")
+                val tx = peer.optLong("txBytes")
+                if (rx == 0L && tx == 0L) continue
+                out[uri] = "rx ${formatBytes(rx)} tx ${formatBytes(tx)}"
+            }
+            out
+        } catch (_: Exception) {
+            emptyMap()
         }
     }
 
