@@ -4,6 +4,14 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.53] — 2026-12-02
+
+### Fixed
+
+- **A poll aborted while dialling no longer counts as a silent exit.** The overlay stack reports "operation aborted" when the handshake to the exit is torn down locally, not when the exit stops answering; one such poll is now repeated instead of starting the recovery ladder, and a fresh link gets twenty seconds to settle.
+- **A lost exit path goes straight to a tunnel rebuild.** A core with no route to the exit does not rebuild its routing table from a new link handshake, so the two link restarts only cost half a minute; the node is rebuilt at once.
+- **An idle client is no longer treated as a lost exit path.** The path check now looks only at the exit path, so a client with no open sessions but a live path keeps its tunnel.
+
 ## [1.5.52] — 2026-12-02
 
 ### Fixed

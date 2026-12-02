@@ -117,8 +117,10 @@ class YggVpnService : VpnService() {
 
         /** A failed exit poll that ran while its link was younger than this
          *  proves nothing: the status request raced the handshake of a fresh
-         *  redial. The verdict is dropped and the poll is repeated instead. */
-        private const val EXIT_LINK_FRESH_MS = 10_000L
+         *  redial. The verdict is dropped and the poll is repeated instead.
+         *  The window covers a rebuild that is still settling: the overlay
+         *  aborted the first handshake 13.6 s after the node had started. */
+        private const val EXIT_LINK_FRESH_MS = 20_000L
 
         /** How soon that repeated poll runs. The link is up by then, and the
          *  next regular slot may be five minutes away with the screen off. */
@@ -575,6 +577,12 @@ class YggVpnService : VpnService() {
     /** Consecutive exit health polls that found the active profile unreachable. */
     private var exitUnreachableCount = 0
 
+    /** True when the last exit poll was aborted while the connection to the
+     *  exit was being opened. The overlay stack reports "operation aborted"
+     *  when the handshake is torn down locally, which is not a silent exit:
+     *  one such poll is repeated, a second one is counted as a failure. */
+    private var exitAbortedOnce = false
+
     /** Earliest time the exit link may be recreated again, elapsed-realtime
      *  millis. A node that is really offline must not be redialled every poll. */
     private var nextExitLinkRestartAt = 0L
@@ -944,6 +952,7 @@ class YggVpnService : VpnService() {
         // another one a minute later.
         exitUnreachableCount = 0
         exitHealStage = 0
+        exitAbortedOnce = false
         exitBaselineLogged = false
         startExitWatch()
         goForeground(VpnState.STATUS_CONNECTED, "")
@@ -2453,11 +2462,29 @@ class YggVpnService : VpnService() {
                 }
                 exitUnreachableCount = 0
                 exitHealStage = 0
+                exitAbortedOnce = false
                 exitLinkRestartBackoffMs = EXIT_LINK_RESTART_MS
             }
             // "denied" means the exit answered and refused this client: its
             // link is fine, so recreating it would only cost a handshake.
             "unreachable" -> {
+                // "operation aborted" is the overlay stack's own verdict on a
+                // handshake that was torn down locally, not a timeout of a
+                // silent exit. One such poll is repeated instead of counting a
+                // failure; a second one in a row is a real problem.
+                if (reason.contains("operation aborted") && !exitAbortedOnce) {
+                    exitAbortedOnce = true
+                    ConnectionLog.append(
+                        "DEBUG",
+                        "the exit poll was aborted while dialling, rechecking instead of counting a failure",
+                    )
+                    mainHandler.postDelayed(
+                        { if (isActive && !stopping) requestExitCheck() },
+                        EXIT_FRESH_RECHECK_MS,
+                    )
+                    return
+                }
+                exitAbortedOnce = false
                 // A poll that ran while the exit link was still handshaking
                 // proves nothing: the status request needs that link, and the
                 // link came up a moment ago. The verdict is dropped and the
@@ -2518,20 +2545,31 @@ class YggVpnService : VpnService() {
                         }
                     }
                 }
-                exitUnreachableCount++
                 // A lost path is not a hiccup: the core says there is no route
-                // to the exit at all, and the next poll may be half an hour
-                // away with the screen off. The first such poll goes straight
-                // to the link restart instead of waiting for a second one.
+                // to the exit at all, and a fresh link handshake does not
+                // rebuild its routing table. The two link restarts of the
+                // ladder only cost half a minute, so a lost path rebuilds the
+                // tunnel at once. An idle client with no sessions but a live
+                // path is not an outage: only the path is checked.
                 val now = SystemClock.elapsedRealtime()
                 val pathLost = now - lastEstablishedAt > EXIT_PATH_SETTLE_MS &&
-                    (core.contains("paths 0") || core.contains("sessions 0"))
+                    core.contains("paths 0")
+                if (pathLost) {
+                    exitUnreachableCount = 0
+                    exitHealStage = 0
+                    exitAbortedOnce = false
+                    nextExitLinkRestartAt = now + exitLinkRestartBackoffMs
+                    exitLinkRestartBackoffMs =
+                        minOf(exitLinkRestartBackoffMs * 2, EXIT_LINK_RESTART_MAX_MS)
+                    ConnectionLog.append("WARN", "the exit path is gone, rebuilding the tunnel")
+                    worker.execute { rebuildTunnel("the exit path is gone") }
+                    return
+                }
+                exitUnreachableCount++
                 // The first step waits for a second failed poll, because one can
                 // be a hiccup. After a step has run, a single silent poll is
                 // enough: that poll was already given the stage pause.
-                if (exitHealStage == 0 && exitUnreachableCount < EXIT_UNREACHABLE_BEFORE_RESTART &&
-                    !pathLost
-                ) {
+                if (exitHealStage == 0 && exitUnreachableCount < EXIT_UNREACHABLE_BEFORE_RESTART) {
                     return
                 }
                 if (now < nextExitLinkRestartAt) return
