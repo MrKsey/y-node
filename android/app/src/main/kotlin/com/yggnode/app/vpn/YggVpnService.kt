@@ -157,9 +157,13 @@ class YggVpnService : VpnService() {
          *  problem and drain the battery. */
         private const val CORE_REBUILD_MIN_MS = 30_000L
 
-        /** Long enough for one round of Go timers to run, short enough not to
-         *  keep the CPU up for a noticeable share of the interval. */
-        private const val SCREEN_OFF_WAKE_LOCK_MS = 4_000L
+        /** Long enough for one round of Go timers to run and for the exit
+         *  health poll, whose budget is eight seconds, to answer. A lock of
+         *  four seconds parked the CPU while the reply was still on its way,
+         *  so the peer timeout of the server stayed armed until the next slot.
+         *  The slot runs every five to nine minutes, and the extra eight
+         *  seconds of CPU cost nothing noticeable. */
+        private const val SCREEN_OFF_WAKE_LOCK_MS = 12_000L
         private const val DATA_ACTIVITY_REFRESH_MS = 1_000L
 
         /** How long the CPU is kept up after a burst of traffic with the screen

@@ -4,6 +4,12 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.56] — 2026-12-03
+
+### Fixed
+
+- **The wake slot keeps the CPU up long enough to answer the exit check.** The alarm held it for four seconds while the health poll was allowed eight, so the reply left after the CPU parked and the peer timeout of the server stayed armed until the next slot; the lock now covers the whole poll.
+
 ## [1.5.55] — 2026-12-03
 
 ### Fixed
