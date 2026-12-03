@@ -4,6 +4,13 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.57] — 2026-12-03
+
+### Fixed
+
+- **A silent exit is noticed in half a minute instead of minutes.** With the screen off the health poll ran on the five-minute alarm slot, so the recovery ladder needed two of them before it recreated the link and every app sat on the direct connection meanwhile; a silent verdict now retries in fifteen seconds, and the slot holds the CPU up for the retry.
+- **The recreated link is checked while the CPU is still awake.** The poll after a stage pause was scheduled on a timer the parked CPU did not run, so the verdict of the fresh link arrived on the next alarm slot; the pause and the poll now hold a wake lock.
+
 ## [1.5.56] — 2026-12-03
 
 ### Fixed

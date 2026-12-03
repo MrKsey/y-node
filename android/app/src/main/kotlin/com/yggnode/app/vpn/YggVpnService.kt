@@ -96,6 +96,18 @@ class YggVpnService : VpnService() {
          *  before its link is recreated. One failed poll can be a hiccup. */
         private const val EXIT_UNREACHABLE_BEFORE_RESTART = 2
 
+        /** Gap between two health polls while the active exit is silent and the
+         *  screen is off. The five-minute alarm slot made the ladder wait two
+         *  slots before it recreated the link, so every app sat on the direct
+         *  connection for minutes after a single dead path. */
+        private const val EXIT_SILENT_RECHECK_MS = 15_000L
+
+        /** How many silent polls in a row keep the short gap. An exit that is
+         *  really down must not cost more battery than the slow slot did: the
+         *  ladder runs a full cycle in about four polls, and two cycles are
+         *  plenty to tell a dead path from a dead exit. */
+        private const val EXIT_SILENT_POLL_LIMIT = 8
+
         /** Budget of one status request in the health loop. The Go bridge caps
          *  a single profile at the same value, so a silent exit cannot hold the
          *  loop for the sum of every profile. */
@@ -616,6 +628,11 @@ class YggVpnService : VpnService() {
 
     /** Consecutive exit health polls that found the active profile unreachable. */
     private var exitUnreachableCount = 0
+
+    /** Silent polls in a row, including the ones the ladder already acted on.
+     *  It decides how long the short retry gap stays on: reset by any poll that
+     *  gets an answer, grows while the exit stays silent. */
+    private var exitSilentPolls = 0
 
     /** True when the last exit poll was aborted while the connection to the
      *  exit was being opened. The overlay stack reports "operation aborted"
@@ -2462,6 +2479,26 @@ class YggVpnService : VpnService() {
                 }
                 noteExitHealth(status)
                 pushStats()
+                // A silent exit is retried on a short gap while the ladder is
+                // still working: it needs two failed polls before the link is
+                // recreated, and the five-minute slot kept every app on the
+                // direct connection for minutes. The counter stops the short
+                // gap after a couple of minutes, so an exit that is really down
+                // costs no more battery than before.
+                val silent = activeExitState(status) == "unreachable"
+                if (!silent) exitSilentPolls = 0
+                val shortRetry = silent && !screenInteractive &&
+                    exitSilentPolls <= EXIT_SILENT_POLL_LIMIT
+                if (shortRetry) {
+                    // The wait below is a Java timer: it does not fire while the
+                    // CPU is parked, so the slot is held open for the retry.
+                    acquireWakeLock()
+                    mainHandler.removeCallbacks(releaseWakeLockRunnable)
+                    mainHandler.postDelayed(
+                        releaseWakeLockRunnable,
+                        EXIT_SILENT_RECHECK_MS + EXIT_CHECK_MS + 2_000L,
+                    )
+                }
                 // The health check is an HTTP round trip through the tunnel.
                 // With the window hidden it is only kept warm: the data path
                 // never waits for it, so one check a minute is plenty. With the
@@ -2470,6 +2507,7 @@ class YggVpnService : VpnService() {
                 // five-minute slot as the supervisor.
                 val base = current.healthCheckSec.coerceIn(5, 120) * 1000L
                 val sleep = when {
+                    shortRetry -> EXIT_SILENT_RECHECK_MS
                     // The same slot as the supervisor: the exit keeps forwarding
                     // without the poll, so this only refreshes its health.
                     !screenInteractive -> maxOf(base, wakeupIntervalMs())
@@ -2711,6 +2749,7 @@ class YggVpnService : VpnService() {
                     return
                 }
                 exitUnreachableCount++
+                exitSilentPolls++
                 // The first step waits for a second failed poll, because one can
                 // be a hiccup. After a step has run, a single silent poll is
                 // enough: that poll was already given the stage pause.
@@ -2775,6 +2814,18 @@ class YggVpnService : VpnService() {
 
     /** Asks for one health poll after the stage pause of the recovery ladder. */
     private fun requestExitCheckLater() {
+        // The pause plus the budget of the poll that follows it: without the
+        // lock the CPU parks after the last write, and the verdict of the fresh
+        // link waits for the next five-minute slot, which is exactly the delay
+        // the ladder exists to remove.
+        if (!screenInteractive) {
+            acquireWakeLock()
+            mainHandler.removeCallbacks(releaseWakeLockRunnable)
+            mainHandler.postDelayed(
+                releaseWakeLockRunnable,
+                EXIT_HEAL_STAGE_MS + EXIT_CHECK_MS + 2_000L,
+            )
+        }
         mainHandler.postDelayed(
             { if (isActive && !stopping) requestExitCheck() },
             EXIT_HEAL_STAGE_MS + 3_000L,
