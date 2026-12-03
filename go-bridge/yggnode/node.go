@@ -80,6 +80,13 @@ func (g *goLogger) emit(level, format string, args ...any) {
 	if msg == "" {
 		return
 	}
+	// A link that this app closes on purpose makes the core report the canceled
+	// read of its own socket. The line repeats the restart message and says
+	// nothing about the network, so it is dropped instead of teaching the user
+	// to ignore the log.
+	if strings.Contains(msg, "failed to get reader: context canceled") {
+		return
+	}
 	out.Log(level, msg)
 }
 
@@ -938,6 +945,26 @@ func (n *Node) WarmExit() {
 		defer cancel()
 		_, _ = manager.udpAssociation(ctx)
 	}()
+}
+
+// ProbeExitSocks answers whether the SOCKS port of the active exit accepts a
+// connection right now. Every app connection starts with this dial, so it is
+// the fastest honest verdict about the exit: a lost route fails it in about two
+// seconds, while the status request waits for its whole budget and then reports
+// the same thing.
+func (n *Node) ProbeExitSocks(timeoutMs int) bool {
+	n.mu.Lock()
+	manager := n.exit
+	n.mu.Unlock()
+	if manager == nil {
+		return false
+	}
+	if timeoutMs <= 0 || timeoutMs > 10000 {
+		timeoutMs = int(exitSocksProbeBudget / time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	return manager.probeActiveSOCKS(ctx)
 }
 
 // NotePathWarmup marks the moment the network path starts over. The first

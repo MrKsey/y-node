@@ -78,6 +78,18 @@ const (
 	// happier by waiting longer: the card gets a verdict and the next poll
 	// tries again.
 	exitCheckBudget = 8 * time.Second
+
+	// exitSocksProbeBudget caps the quick check of the SOCKS port. A route
+	// that is gone fails this dial in about two seconds, while the status
+	// request would wait for its whole budget before saying the same thing.
+	exitSocksProbeBudget = 2 * time.Second
+
+	// exitQuietWindow is how long a data-path dial skips an exit that was
+	// just found unreachable. The apps get the direct connection at once
+	// instead of paying a dial timeout per connection, and the health loop
+	// keeps probing the exit in the background. Any answer from the exit
+	// clears the window, and it expires on its own after this pause.
+	exitQuietWindow = 20 * time.Second
 )
 
 type profileHealth struct {
@@ -148,6 +160,10 @@ type profileHealth struct {
 	// out of the UDP failover list for a while, so every DNS query does not pay
 	// for another refused handshake.
 	udpUnsupportedUntil time.Time
+	// quietUntil stops data-path dials from paying a timeout for an exit that
+	// was just found unreachable. It is cleared by any answer from the exit and
+	// by a link restart, so a recovered path is used at once.
+	quietUntil time.Time
 }
 
 // upstreamDialer is the single place tun2socks sends its upstream connections
@@ -246,6 +262,12 @@ type exitManager struct {
 	// and their fallback to the direct path is not an outage: it is logged at
 	// debug.
 	warmAt atomic.Int64
+
+	// fallbackWarned is true once the current outage was reported. Every app
+	// connection that falls back to the direct path would otherwise repeat the
+	// same pair of lines, and a burst of connections would bury the one line
+	// that describes the outage.
+	fallbackWarned bool
 }
 
 func newExitManager(raw string, inner *internalNet, direct *directDialer, log *goLogger) (*exitManager, error) {
@@ -537,7 +559,7 @@ func (m *exitManager) DialContext(ctx context.Context, network, address string) 
 	var lastErr error
 	var destinationErr error
 	for _, profile := range m.activeProfiles() {
-		if m.isDenied(profile.ID) {
+		if m.isDenied(profile.ID) || m.quietExit(profile.ID) {
 			continue
 		}
 		started := time.Now()
@@ -565,7 +587,6 @@ func (m *exitManager) DialContext(ctx context.Context, network, address string) 
 		} else {
 			m.markFailure(profile.ID, err)
 		}
-		m.log.emit("debug", "exit %s: %v", profile.Name, err)
 	}
 
 	if destinationErr != nil {
@@ -573,11 +594,13 @@ func (m *exitManager) DialContext(ctx context.Context, network, address string) 
 	}
 	cfg := m.config()
 	if cfg.FallbackDirect {
-		m.warnEarly("the exit node is not reachable, using the direct connection")
+		// One line per outage, not one per connection: a dead path used to
+		// write a debug and a warn line for every app connection at once.
+		m.warnFallback(lastErr)
 		return m.direct.DialContext(ctx, network, address)
 	}
 	if lastErr == nil {
-		lastErr = errors.New("no exit node is available")
+		lastErr = errExitUnreachable
 	}
 	return nil, lastErr
 }
@@ -642,6 +665,12 @@ func (m *exitManager) dialUDP(ctx context.Context, network, address string) (net
 	}
 	if !m.config().udpEnabled() {
 		return nil, errUDPDisabled
+	}
+	// UDP never falls back to the direct path, and an exit that was just found
+	// unreachable would only add its dial timeout to every datagram. The
+	// association is dialed again after the quiet window or a link restart.
+	if profiles := m.activeProfiles(); len(profiles) > 0 && m.quietExit(profiles[0].ID) {
+		return nil, errExitUnreachable
 	}
 
 	var lastErr error
@@ -737,7 +766,7 @@ func (m *exitManager) openUDPAssociation(ctx context.Context) (*socksUDPAssociat
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if m.isDenied(profile.ID) || m.isUDPUnsupported(profile.ID) {
+		if m.isDenied(profile.ID) || m.quietExit(profile.ID) || m.isUDPUnsupported(profile.ID) {
 			continue
 		}
 		started := time.Now()
@@ -868,6 +897,58 @@ func (m *exitManager) isDenied(id string) bool {
 	return ok && !health.deniedUntil.IsZero() && time.Now().Before(health.deniedUntil)
 }
 
+// quietExit reports whether a data-path dial should skip this exit. The last
+// check found it unreachable and the verdict is still fresh, so the connection
+// goes to the direct path at once instead of paying the dial timeout of the
+// dead exit for every single connection of every app.
+func (m *exitManager) quietExit(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	health, ok := m.health[id]
+	return ok && !health.quietUntil.IsZero() && time.Now().Before(health.quietUntil)
+}
+
+// probeActiveSOCKS checks the data path of the selected exit and stores the
+// verdict. A dead route fails the greeting in about two seconds and quiets the
+// exit for every app connection; a working one clears the quiet verdict. The
+// status API is not involved: this is the fast first stage of the health check.
+func (m *exitManager) probeActiveSOCKS(ctx context.Context) bool {
+	profiles := m.activeProfiles()
+	if len(profiles) == 0 {
+		return false
+	}
+	profile := profiles[0]
+	started := time.Now()
+	if _, err := m.probeSOCKS(ctx, profile); err != nil {
+		// A check that ran out of its own budget says nothing about the exit.
+		if ctx.Err() == nil {
+			m.markFailure(profile.ID, err)
+		}
+		return false
+	}
+	m.markSuccess(profile.ID, time.Since(started))
+	return true
+}
+
+// warnFallback writes one line per outage. The first connection that falls
+// back to the direct path names the error; every later one stays quiet until
+// the exit answers again or its links are recreated. Without this a burst of
+// connections wrote one debug and one warn line each for the same dead path.
+func (m *exitManager) warnFallback(err error) {
+	m.mu.Lock()
+	warned := m.fallbackWarned
+	m.fallbackWarned = true
+	m.mu.Unlock()
+	if warned {
+		return
+	}
+	if err != nil {
+		m.warnEarly("the exit node is not reachable, using the direct connection (%v)", err)
+		return
+	}
+	m.warnEarly("the exit node is not reachable, using the direct connection")
+}
+
 // markLoad stores the counters the status API reported for this client.
 func (m *exitManager) markLoad(id string, connections, refused, quotaRefused int, limitRefused *int, maxConns, udpAssociations, maxUDPAssociations int, suspended bool, quota *exitQuota) {
 	m.mu.Lock()
@@ -907,6 +988,8 @@ func (m *exitManager) markSuccess(id string, latency time.Duration) {
 	health.CheckedAt = time.Now().Unix()
 	health.deniedUntil = time.Time{}
 	health.APIMissing = false
+	health.quietUntil = time.Time{}
+	m.fallbackWarned = false
 }
 
 // markChecking clears the verdict of the previous poll before a new one runs.
@@ -943,6 +1026,8 @@ func (m *exitManager) markProxy(id string, latency time.Duration) {
 	health.CheckedAt = time.Now().Unix()
 	health.deniedUntil = time.Time{}
 	health.APIMissing = true
+	health.quietUntil = time.Time{}
+	m.fallbackWarned = false
 }
 
 func (m *exitManager) markFailure(id string, err error) {
@@ -956,6 +1041,7 @@ func (m *exitManager) markFailure(id string, err error) {
 	health.State = exitStateUnreachable
 	health.Error = err.Error()
 	health.CheckedAt = time.Now().Unix()
+	health.quietUntil = time.Now().Add(exitQuietWindow)
 	if isSocksDenied(err) {
 		// An exhausted traffic quota or an operator suspension is answered with
 		// the same SOCKS reply as a real denial. Neither denies this device: the
@@ -965,6 +1051,7 @@ func (m *exitManager) markFailure(id string, err error) {
 		// allowed" (the data path is refused) on every poll.
 		if health.Suspended || (health.Quota != nil && health.Quota.Exhausted) {
 			health.State = exitStateOnline
+			health.quietUntil = time.Time{}
 			return
 		}
 		health.State = exitStateDenied
@@ -988,6 +1075,8 @@ func (m *exitManager) markReachable(id string, latency time.Duration, err error)
 	health.Error = err.Error()
 	health.CheckedAt = time.Now().Unix()
 	health.deniedUntil = time.Time{}
+	health.quietUntil = time.Time{}
+	m.fallbackWarned = false
 }
 
 func isSocksDenied(err error) bool {
@@ -1042,6 +1131,10 @@ const (
 // answered the SOCKS5 greeting. The server does that when a connection limit
 // turns the client away: unlike an allowlist denial, it has no reply to send.
 var errExitDropped = errors.New("the exit dropped the connection before the SOCKS5 greeting (connection limit?)")
+
+// errExitUnreachable is returned when the exit was just found unreachable and
+// the data path must not pay another dial timeout for it.
+var errExitUnreachable = errors.New("the exit node is unreachable")
 
 // socks5Connect performs a no-auth CONNECT on an already connected socket.
 func socks5Connect(ctx context.Context, conn net.Conn, ip net.IP, port int) error {

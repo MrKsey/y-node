@@ -4,6 +4,18 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.60] — 2026-12-04
+
+### Fixed
+
+- **A lost exit path is found in two seconds and its link is recreated first.** The health check now opens the SOCKS port of the active exit before the status request, so a dead route fails the greeting in about two seconds instead of spending the whole eight-second budget; a failed probe starts the recovery ladder at once, the pinned exit link is recreated before the other links, and the wake after a sleep uses the same probe.
+- **Traffic no longer goes into a dead exit.** A failed check quiets the exit for twenty seconds: TCP connections fall back to the direct path at once and UDP datagrams are dropped instead of waiting for a dial timeout, and the first answer from the exit clears the verdict.
+- **The log says one line per outage.** The per-connection debug and warn pair of the direct fallback is gone, and the core's "failed to get reader: context canceled" line from a local link restart is dropped.
+
+### Changed
+
+- **The screen poll no longer wakes the exit health loop.** The fifteen-second nudge read the profile state and asked for a poll on every tick, while the health loop already retries a silent exit on its own short gap; the poll now only refreshes the real screen state.
+
 ## [1.5.59] — 2026-12-03
 
 ### Fixed

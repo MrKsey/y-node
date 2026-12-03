@@ -113,6 +113,11 @@ class YggVpnService : VpnService() {
          *  loop for the sum of every profile. */
         private const val EXIT_CHECK_MS = 8_000L
 
+        /** Budget of the fast first stage of the exit check: one SOCKS greeting
+         *  over the same path the traffic uses. A lost route fails it in about
+         *  two seconds, while the status request waits its whole budget. */
+        private const val EXIT_SOCKS_PROBE_MS = 2_000L
+
         /** The first wait after an exit link was recreated, and the cap it
          *  doubles up to while the exit stays unreachable. A node that is
          *  really offline must not be redialled every minute. */
@@ -122,11 +127,6 @@ class YggVpnService : VpnService() {
         /** How close together the drop contexts of one burst may be. A
          *  screen-off drop closes every public link at once. */
         private const val DROP_DETAILS_GAP_MS = 1_000L
-
-        /** How often a packet of the data path may nudge the exit health loop
-         *  while the screen is off. The profile state is a local read, and the
-         *  alarm slot in Doze can be half an hour away. */
-        private const val EXIT_NUDGE_MS = 10_000L
 
         /** How long a tunnel must be up before a lost exit path is treated as
          *  an outage. The first moments after a connect are a warm-up. */
@@ -699,9 +699,6 @@ class YggVpnService : VpnService() {
 
     /** When the CPU was last kept up for a redial after a link died. */
     private var lastRedialWakeAt = 0L
-
-    /** When the data path last nudged the exit health loop, elapsed millis. */
-    private var lastExitNudgeAt = 0L
 
     /** True while a background pool refill is running on the worker. */
     @Volatile
@@ -1786,23 +1783,75 @@ class YggVpnService : VpnService() {
         // suspended timer from a clock that moved.
         ConnectionLog.append(
             "SERVICE",
-            "$reason, elapsed ${SystemClock.elapsedRealtime() / 1000}s, restarting the peer links",
+            "wake after $reason, elapsed ${SystemClock.elapsedRealtime() / 1000}s",
         )
         worker.execute {
             val sup = supervisor
             if (sup != null) {
+                val current = prefs.settings()
+                // The SOCKS greeting of the exit is the fastest honest check of
+                // the path the traffic uses: a lost route fails it in about two
+                // seconds, while the status request waits its whole budget for
+                // the same verdict.
+                if (current.exitActive() && !probeExitPath()) {
+                    // The peers dropped by the "exit node only" mode are
+                    // restored first: a restore dials them afresh, and
+                    // restarting a fresh link would only cancel it again.
+                    sup.setExitOnly(false)
+                    val peers = sup.currentPeers()
+                    val pinned = peers.filter { it.pinned }
+                    ConnectionLog.append(
+                        "WARN",
+                        "the exit path is gone after $reason, recreating its link",
+                    )
+                    if (pinned.isEmpty()) {
+                        sup.restartLinks(peers, "the exit path is gone")
+                    } else {
+                        // The link of the exit is recreated first: it is the one
+                        // the traffic needs, and the other links may take
+                        // another second to come back.
+                        sup.restartLinks(pinned, "the exit path is gone")
+                        sup.restartLinks(peers.filter { !it.pinned }, reason)
+                    }
+                    // A fresh link needs a moment to handshake, and the radio
+                    // itself may still be waking: one probe that races them
+                    // would blame the exit for the wake and rebuild the tunnel.
+                    var alive = false
+                    for (attempt in 0 until 2) {
+                        sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
+                        if (probeExitPath()) {
+                            alive = true
+                            break
+                        }
+                    }
+                    if (alive) {
+                        ConnectionLog.append("INFO", "the exit answers again after the link restart")
+                        return@execute
+                    }
+                    ConnectionLog.append(
+                        "WARN",
+                        "the exit is still silent after the link restart, rebuilding the tunnel",
+                    )
+                    rebuildTunnel("the exit does not answer after $reason")
+                    return@execute
+                }
+                if (current.exitActive()) {
+                    // The exit path answered, so the links stayed: warming the
+                    // association now keeps the first DNS query after the wake
+                    // inside its budget.
+                    node.warmExit()
+                    ConnectionLog.append(
+                        "INFO",
+                        "the exit answers after $reason, keeping the peer links",
+                    )
+                    sup.setExitOnly(false)
+                    return@execute
+                }
                 // A link that carries a request is alive, whatever the sleep
                 // did to the socket. Recreating it then costs the exit session
                 // and a handshake for nothing, and the exit reports the drop as
                 // a fresh uptime. Only a link that stays silent is redialled.
                 if (probeOverlay()) {
-                    // The links stayed, and the association of the exit may
-                    // have survived the sleep with them: warming it now keeps
-                    // the first DNS query after the wake inside its budget.
-                    // A link that is about to be recreated is not warmed here:
-                    // the dial would race its handshake and log a timeout for
-                    // an association that opens a moment later anyway.
-                    node.warmExit()
                     ConnectionLog.append(
                         "INFO",
                         "the overlay answers after $reason, keeping the peer links",
@@ -1972,6 +2021,45 @@ class YggVpnService : VpnService() {
         if (!current.exitActive()) return null
         return current.exitProfiles.firstOrNull { it.id == current.exitActiveId }
             ?: current.exitProfiles.firstOrNull()
+    }
+
+    /**
+     * One SOCKS greeting to the active exit, the fast first stage of a check.
+     *
+     * The greeting goes over the same overlay path the public traffic uses, so
+     * a lost route fails it in about two seconds. A bridge that cannot answer
+     * yet is not a verdict about the exit: the caller falls back to the status
+     * request.
+     */
+    private fun probeExitPath(): Boolean {
+        return try {
+            node.probeExitSocks(EXIT_SOCKS_PROBE_MS)
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    /**
+     * A status answer for the active exit when the fast SOCKS probe failed.
+     *
+     * The status request would only spend its whole budget on the same dead
+     * path, so the verdict of the probe is reported as the poll result. The
+     * recovery ladder then sees an unreachable exit and recreates its link.
+     */
+    private fun exitProbeFailureStatus(current: Settings): String {
+        val profile = current.exitProfiles.firstOrNull { it.id == current.exitActiveId }
+            ?: current.exitProfiles.firstOrNull() ?: return ""
+        return JSONObject().apply {
+            put("activeId", profile.id)
+            put("profiles", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("id", profile.id)
+                    put("address", profile.address)
+                    put("state", "unreachable")
+                    put("error", "the SOCKS port of the exit does not answer")
+                })
+            })
+        }.toString()
     }
 
     /**
@@ -2172,7 +2260,6 @@ class YggVpnService : VpnService() {
     private fun noteDataActivity(bytes: Int) {
         if (screenInteractive) return
         val now = SystemClock.elapsedRealtime()
-        nudgeExitHealth(now)
         bytesSinceRenew += bytes
         if (now - lastActivityAt < DATA_ACTIVITY_REFRESH_MS) return
         if (bytesSinceRenew < DATA_ACTIVITY_MIN_BYTES) return
@@ -2181,33 +2268,6 @@ class YggVpnService : VpnService() {
         acquireWakeLock()
         mainHandler.removeCallbacks(releaseWakeLockRunnable)
         mainHandler.postDelayed(releaseWakeLockRunnable, DATA_ACTIVITY_WAKE_LOCK_MS)
-    }
-
-    /**
-     * Wakes the exit health loop while the screen is off and traffic flows.
-     *
-     * The alarm is the only timer in Doze, and some vendor builds fire it far
-     * less often than the five-minute slot. A dead exit path then stays
-     * unnoticed for half an hour while the apps quietly fall back to the direct
-     * connection. A packet has already woken the CPU, and the profile state is
-     * a local read of the bridge, so the loop is asked to look now instead of
-     * waiting for the next slot.
-     */
-    private fun nudgeExitHealth(now: Long) {
-        if (!isActive || stopping) return
-        if (now - lastExitNudgeAt < EXIT_NUDGE_MS) return
-        // An exit that has been silent through the whole short-retry budget is
-        // down for real: the loop is back on the five-minute slot, and waking
-        // it every ten seconds would only spend the battery the limit exists
-        // to save.
-        if (exitSilentPolls > EXIT_SILENT_POLL_LIMIT) return
-        lastExitNudgeAt = now
-        val raw = try {
-            node.exitStatusJSON
-        } catch (_: Throwable) {
-            return
-        }
-        if (activeExitState(raw) == "unreachable") requestExitCheck()
     }
 
     /**
@@ -2348,15 +2408,6 @@ class YggVpnService : VpnService() {
             // service stays in the panel and only this poll can rebuild it.
             if (!isActive && !screenPaused) return
             screenMonitor?.refresh()
-            // The health loop sleeps on the alarm slot with the screen off,
-            // and the data-path nudge needs a packet that an app stalled after
-            // a failed dial may never send. The profile state is a local read
-            // of the bridge, so it is taken here, off the main thread, and a
-            // silent exit is asked to be polled right away.
-            if (!screenInteractive && isActive) {
-                val now = SystemClock.elapsedRealtime()
-                snapshotWorker.execute { nudgeExitHealth(now) }
-            }
             if (!screenInteractive && (isActive || screenPaused)) scheduleScreenPoll()
         }
     }
@@ -2491,17 +2542,26 @@ class YggVpnService : VpnService() {
                     // redeemed.
                     registered = refreshRegistration(current)
                 }
-                val status = try {
-                    // The health loop refreshes every configured profile, so
-                    // the profile page shows the state of the whole list. The
-                    // checks run in parallel with one budget each, so a silent
-                    // node cannot delay the answer of the active one.
-                    node.checkExitProfiles(EXIT_CHECK_MS)
-                } catch (t: Throwable) {
-                    ConnectionLog.append("WARN", "exit health check failed: ${t.message}")
-                    ""
+                // The fast first stage: one SOCKS greeting to the active exit
+                // over the same path the traffic uses. A lost route fails it in
+                // about two seconds, so the slow status request is skipped then:
+                // it would only spend its whole budget on the same dead path.
+                val probeFailed = current.exitActive() && !probeExitPath()
+                val status = if (probeFailed) {
+                    exitProbeFailureStatus(current)
+                } else {
+                    try {
+                        // The health loop refreshes every configured profile, so
+                        // the profile page shows the state of the whole list. The
+                        // checks run in parallel with one budget each, so a silent
+                        // node cannot delay the answer of the active one.
+                        node.checkExitProfiles(EXIT_CHECK_MS)
+                    } catch (t: Throwable) {
+                        ConnectionLog.append("WARN", "exit health check failed: ${t.message}")
+                        ""
+                    }
                 }
-                noteExitHealth(status)
+                noteExitHealth(status, probeFailed)
                 pushStats()
                 // A silent exit is retried on a short gap while the ladder is
                 // still working: it needs two failed polls before the link is
@@ -2509,7 +2569,7 @@ class YggVpnService : VpnService() {
                 // direct connection for minutes. The counter stops the short
                 // gap after a couple of minutes, so an exit that is really down
                 // costs no more battery than before.
-                val silent = activeExitState(status) == "unreachable"
+                val silent = probeFailed || activeExitState(status) == "unreachable"
                 if (!silent) exitSilentPolls = 0
                 val shortRetry = silent && !screenInteractive &&
                     exitSilentPolls <= EXIT_SILENT_POLL_LIMIT
@@ -2621,8 +2681,12 @@ class YggVpnService : VpnService() {
      *
      * A node that is really offline is not redialled on every poll: the wait
      * doubles from a minute up to five and resets with the first healthy answer.
+     *
+     * [probeFailed] means the fast SOCKS probe already found the path dead. That
+     * verdict is fresh and does not need a second poll: the ladder starts at
+     * once, so the exit link is recreated the moment the screen comes back.
      */
-    private fun noteExitHealth(raw: String) {
+    private fun noteExitHealth(raw: String, probeFailed: Boolean = false) {
         if (raw.isBlank() || !isActive || stopping) return
         var state = ""
         var reason = ""
@@ -2799,8 +2863,12 @@ class YggVpnService : VpnService() {
                 exitSilentPolls++
                 // The first step waits for a second failed poll, because one can
                 // be a hiccup. After a step has run, a single silent poll is
-                // enough: that poll was already given the stage pause.
-                if (exitHealStage == 0 && exitUnreachableCount < EXIT_UNREACHABLE_BEFORE_RESTART) {
+                // enough: that poll was already given the stage pause. A failed
+                // SOCKS probe is a fresh verdict of the data path itself and
+                // starts the ladder at once.
+                if (exitHealStage == 0 && !probeFailed &&
+                    exitUnreachableCount < EXIT_UNREACHABLE_BEFORE_RESTART
+                ) {
                     return
                 }
                 if (now < nextExitLinkRestartAt) return
