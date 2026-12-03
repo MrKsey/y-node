@@ -652,6 +652,11 @@ class YggVpnService : VpnService() {
      *  silent poll rebuilds the whole tunnel and resets the ladder. */
     private var exitHealStage = 0
 
+    /** True once the exit link was recreated after the core reported no path
+     *  to the exit. A fresh poll that still finds no path rebuilds the whole
+     *  tunnel: the route did not come back with a new link. */
+    private var exitPathLinkTried = false
+
     /** True once the core state was logged for the current exit session, so
      *  the outage report has a baseline to compare its counters against. */
     private var exitBaselineLogged = false
@@ -1011,6 +1016,7 @@ class YggVpnService : VpnService() {
         exitUnreachableCount = 0
         exitHealStage = 0
         exitAbortedOnce = false
+        exitPathLinkTried = false
         exitBaselineLogged = false
         startExitWatch()
         goForeground(VpnState.STATUS_CONNECTED, "")
@@ -2627,7 +2633,7 @@ class YggVpnService : VpnService() {
         }
         when (state) {
             "online" -> {
-                if (exitUnreachableCount > 0 || exitHealStage > 0) {
+                if (exitUnreachableCount > 0 || exitHealStage > 0 || exitPathLinkTried) {
                     ConnectionLog.append("INFO", "the exit node answers again")
                     ConnectionLog.append("INFO", coreStats(exitAddress))
                 } else if (!exitBaselineLogged) {
@@ -2639,6 +2645,7 @@ class YggVpnService : VpnService() {
                 exitUnreachableCount = 0
                 exitHealStage = 0
                 exitAbortedOnce = false
+                exitPathLinkTried = false
                 exitLinkRestartBackoffMs = EXIT_LINK_RESTART_MS
             }
             // "denied" means the exit answered and refused this client: its
@@ -2729,11 +2736,13 @@ class YggVpnService : VpnService() {
                     }
                 }
                 // A lost path is not a hiccup: the core says there is no route
-                // to the exit at all, and a fresh link handshake does not
-                // rebuild its routing table. The two link restarts of the
-                // ladder only cost half a minute, so a lost path rebuilds the
-                // tunnel at once. An idle client with no sessions but a live
-                // path is not an outage: only the path is checked.
+                // to the exit at all. A fresh link handshake can rebuild that
+                // route, so the exit link is recreated first and the tunnel is
+                // rebuilt only if a fresh poll still finds no path. The rebuild
+                // costs the exit session and every TCP stream of the apps,
+                // while the link restart costs one handshake. An idle client
+                // with no sessions but a live path is not an outage: only the
+                // path is checked.
                 val now = SystemClock.elapsedRealtime()
                 val pathLost = now - lastEstablishedAt > EXIT_PATH_SETTLE_MS &&
                     core.contains("paths 0")
@@ -2744,10 +2753,30 @@ class YggVpnService : VpnService() {
                     nextExitLinkRestartAt = now + exitLinkRestartBackoffMs
                     exitLinkRestartBackoffMs =
                         minOf(exitLinkRestartBackoffMs * 2, EXIT_LINK_RESTART_MAX_MS)
-                    ConnectionLog.append("WARN", "the exit path is gone, rebuilding the tunnel")
+                    if (!exitPathLinkTried) {
+                        exitPathLinkTried = true
+                        ConnectionLog.append(
+                            "WARN",
+                            "the exit path is gone, recreating its link",
+                        )
+                        worker.execute {
+                            val sup = supervisor ?: return@execute
+                            val pinned = sup.currentPeers().filter { it.pinned }
+                            if (pinned.isEmpty()) return@execute
+                            sup.restartLinks(pinned, "the exit path is gone")
+                        }
+                        requestExitCheckLater()
+                        return
+                    }
+                    exitPathLinkTried = false
+                    ConnectionLog.append(
+                        "WARN",
+                        "the exit path is still gone, rebuilding the tunnel",
+                    )
                     worker.execute { rebuildTunnel("the exit path is gone") }
                     return
                 }
+                exitPathLinkTried = false
                 exitUnreachableCount++
                 exitSilentPolls++
                 // The first step waits for a second failed poll, because one can
