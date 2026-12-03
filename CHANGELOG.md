@@ -4,6 +4,13 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.59] — 2026-12-03
+
+### Fixed
+
+- **A silent exit is noticed within fifteen seconds even when the apps go quiet.** With the screen off the health loop sleeps on the alarm slot, and the data-path nudge needs a packet that an app stalled after a failed dial never sends, so the verdict waited for the next packet or slot; the screen poll now asks for a health check itself, and the short-retry limit still caps the battery cost.
+- **Warming the exit relay no longer races the handshake of a fresh link.** After a wake the UDP association was opened before the links were recreated, so its dial timed out against a link that was still handshaking and only the retry opened it; the association is now warmed only when the links survive the wake, and a recreated link warms it through the reconnect path.
+
 ## [1.5.58] — 2026-12-03
 
 ### Fixed

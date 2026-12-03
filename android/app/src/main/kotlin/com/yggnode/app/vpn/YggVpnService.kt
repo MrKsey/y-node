@@ -632,6 +632,7 @@ class YggVpnService : VpnService() {
     /** Silent polls in a row, including the ones the ladder already acted on.
      *  It decides how long the short retry gap stays on: reset by any poll that
      *  gets an answer, grows while the exit stays silent. */
+    @Volatile
     private var exitSilentPolls = 0
 
     /** True when the last exit poll was aborted while the connection to the
@@ -1790,15 +1791,18 @@ class YggVpnService : VpnService() {
         worker.execute {
             val sup = supervisor
             if (sup != null) {
-                // The exit association and the pinned link may have survived
-                // the sleep. Warming the relay first keeps the first DNS query
-                // after the wake inside its budget.
-                node.warmExit()
                 // A link that carries a request is alive, whatever the sleep
                 // did to the socket. Recreating it then costs the exit session
                 // and a handshake for nothing, and the exit reports the drop as
                 // a fresh uptime. Only a link that stays silent is redialled.
                 if (probeOverlay()) {
+                    // The links stayed, and the association of the exit may
+                    // have survived the sleep with them: warming it now keeps
+                    // the first DNS query after the wake inside its budget.
+                    // A link that is about to be recreated is not warmed here:
+                    // the dial would race its handshake and log a timeout for
+                    // an association that opens a moment later anyway.
+                    node.warmExit()
                     ConnectionLog.append(
                         "INFO",
                         "the overlay answers after $reason, keeping the peer links",
@@ -2192,6 +2196,11 @@ class YggVpnService : VpnService() {
     private fun nudgeExitHealth(now: Long) {
         if (!isActive || stopping) return
         if (now - lastExitNudgeAt < EXIT_NUDGE_MS) return
+        // An exit that has been silent through the whole short-retry budget is
+        // down for real: the loop is back on the five-minute slot, and waking
+        // it every ten seconds would only spend the battery the limit exists
+        // to save.
+        if (exitSilentPolls > EXIT_SILENT_POLL_LIMIT) return
         lastExitNudgeAt = now
         val raw = try {
             node.exitStatusJSON
@@ -2339,6 +2348,15 @@ class YggVpnService : VpnService() {
             // service stays in the panel and only this poll can rebuild it.
             if (!isActive && !screenPaused) return
             screenMonitor?.refresh()
+            // The health loop sleeps on the alarm slot with the screen off,
+            // and the data-path nudge needs a packet that an app stalled after
+            // a failed dial may never send. The profile state is a local read
+            // of the bridge, so it is taken here, off the main thread, and a
+            // silent exit is asked to be polled right away.
+            if (!screenInteractive && isActive) {
+                val now = SystemClock.elapsedRealtime()
+                snapshotWorker.execute { nudgeExitHealth(now) }
+            }
             if (!screenInteractive && (isActive || screenPaused)) scheduleScreenPoll()
         }
     }
