@@ -4,6 +4,13 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.61] — 2026-12-04
+
+### Fixed
+
+- **A cold radio is no longer reported as a dead exit.** Every alarm and screen wake brings the CPU up before the modem, so the two-second SOCKS greeting timed out on a live path and the app restarted a healthy exit link; a timeout now counts as an outage only when the core reports no route to the exit, and the screen wake repeats the greeting before it blames anything.
+- **The "exit node only" mode no longer asks the node to redial a link it just added.** The supervisor saw zero live links in the moment between the drop and the fresh connect and ran a retry with a warning about the whole list; the retry is skipped while only the exit link is meant to stay, and the line now names the configured links.
+
 ## [1.5.60] — 2026-12-04
 
 ### Fixed

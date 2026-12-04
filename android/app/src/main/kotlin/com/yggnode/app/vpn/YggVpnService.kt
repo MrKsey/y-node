@@ -1789,11 +1789,35 @@ class YggVpnService : VpnService() {
             val sup = supervisor
             if (sup != null) {
                 val current = prefs.settings()
-                // The SOCKS greeting of the exit is the fastest honest check of
-                // the path the traffic uses: a lost route fails it in about two
-                // seconds, while the status request waits its whole budget for
-                // the same verdict.
-                if (current.exitActive() && !probeExitPath()) {
+                if (current.exitActive()) {
+                    // The SOCKS greeting of the exit is the fastest honest check
+                    // of the path the traffic uses. A wake brings the CPU up
+                    // before the modem, so a greeting that times out while the
+                    // core still has the exit path says nothing about the exit:
+                    // the radio gets a moment and the probe is repeated before
+                    // any link is blamed.
+                    var probeError = probeExitPath()
+                    if (probeError.isNotEmpty() && isProbeTimeout(probeError) &&
+                        !exitPathGone(current)
+                    ) {
+                        for (attempt in 0 until 2) {
+                            sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
+                            probeError = probeExitPath()
+                            if (probeError.isEmpty()) break
+                        }
+                    }
+                    if (probeError.isEmpty()) {
+                        // The exit path answered, so the links stayed: warming
+                        // the association now keeps the first DNS query after
+                        // the wake inside its budget.
+                        node.warmExit()
+                        ConnectionLog.append(
+                            "INFO",
+                            "the exit answers after $reason, keeping the peer links",
+                        )
+                        sup.setExitOnly(false)
+                        return@execute
+                    }
                     // The peers dropped by the "exit node only" mode are
                     // restored first: a restore dials them afresh, and
                     // restarting a fresh link would only cancel it again.
@@ -1802,24 +1826,24 @@ class YggVpnService : VpnService() {
                     val pinned = peers.filter { it.pinned }
                     ConnectionLog.append(
                         "WARN",
-                        "the exit path is gone after $reason, recreating its link",
+                        "the exit does not answer after $reason, recreating its link",
                     )
                     if (pinned.isEmpty()) {
-                        sup.restartLinks(peers, "the exit path is gone")
+                        sup.restartLinks(peers, "the exit does not answer")
                     } else {
                         // The link of the exit is recreated first: it is the one
                         // the traffic needs, and the other links may take
                         // another second to come back.
-                        sup.restartLinks(pinned, "the exit path is gone")
+                        sup.restartLinks(pinned, "the exit does not answer")
                         sup.restartLinks(peers.filter { !it.pinned }, reason)
                     }
-                    // A fresh link needs a moment to handshake, and the radio
-                    // itself may still be waking: one probe that races them
-                    // would blame the exit for the wake and rebuild the tunnel.
+                    // A fresh link needs a moment to handshake: one probe that
+                    // races it would blame the exit for the wake and rebuild the
+                    // tunnel.
                     var alive = false
                     for (attempt in 0 until 2) {
                         sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
-                        if (probeExitPath()) {
+                        if (probeExitPath().isEmpty()) {
                             alive = true
                             break
                         }
@@ -1833,18 +1857,6 @@ class YggVpnService : VpnService() {
                         "the exit is still silent after the link restart, rebuilding the tunnel",
                     )
                     rebuildTunnel("the exit does not answer after $reason")
-                    return@execute
-                }
-                if (current.exitActive()) {
-                    // The exit path answered, so the links stayed: warming the
-                    // association now keeps the first DNS query after the wake
-                    // inside its budget.
-                    node.warmExit()
-                    ConnectionLog.append(
-                        "INFO",
-                        "the exit answers after $reason, keeping the peer links",
-                    )
-                    sup.setExitOnly(false)
                     return@execute
                 }
                 // A link that carries a request is alive, whatever the sleep
@@ -2027,26 +2039,52 @@ class YggVpnService : VpnService() {
      * One SOCKS greeting to the active exit, the fast first stage of a check.
      *
      * The greeting goes over the same overlay path the public traffic uses, so
-     * a lost route fails it in about two seconds. A bridge that cannot answer
-     * yet is not a verdict about the exit: the caller falls back to the status
-     * request.
+     * a lost route fails it in about two seconds. An empty string means the
+     * port answered; otherwise the text names the failure. A bridge that cannot
+     * answer yet is not a verdict about the exit.
      */
-    private fun probeExitPath(): Boolean {
+    private fun probeExitPath(): String {
         return try {
-            node.probeExitSocks(EXIT_SOCKS_PROBE_MS)
+            node.probeExitSocks(EXIT_SOCKS_PROBE_MS).orEmpty()
         } catch (_: Throwable) {
-            true
+            ""
         }
     }
 
     /**
-     * A status answer for the active exit when the fast SOCKS probe failed.
+     * True when the core itself reports no route to the exit.
+     *
+     * The probe is the fast signal, but its failure is not proof: an alarm or a
+     * screen wake brings the CPU up before the modem, and the first greeting
+     * through four hops outlives the two-second budget while the exit is fine.
+     * The core keeps the path table, so only a missing exit path there turns a
+     * missed greeting into an outage.
+     */
+    private fun exitPathGone(current: Settings): Boolean {
+        val profile = current.exitProfiles.firstOrNull { it.id == current.exitActiveId }
+            ?: current.exitProfiles.firstOrNull() ?: return false
+        val line = try {
+            node.coreStats(profile.address).orEmpty()
+        } catch (_: Throwable) {
+            return false
+        }
+        return line.contains("paths 0") || line.contains("no exit path")
+    }
+
+    /** A greeting that ran out of its own budget says nothing about the exit. */
+    private fun isProbeTimeout(error: String): Boolean {
+        return error.contains("timeout") || error.contains("deadline exceeded")
+    }
+
+    /**
+     * A status answer for the active exit when the fast SOCKS probe failed for
+     * a reason that is not a cold radio.
      *
      * The status request would only spend its whole budget on the same dead
      * path, so the verdict of the probe is reported as the poll result. The
      * recovery ladder then sees an unreachable exit and recreates its link.
      */
-    private fun exitProbeFailureStatus(current: Settings): String {
+    private fun exitProbeFailureStatus(current: Settings, reason: String): String {
         val profile = current.exitProfiles.firstOrNull { it.id == current.exitActiveId }
             ?: current.exitProfiles.firstOrNull() ?: return ""
         return JSONObject().apply {
@@ -2056,7 +2094,7 @@ class YggVpnService : VpnService() {
                     put("id", profile.id)
                     put("address", profile.address)
                     put("state", "unreachable")
-                    put("error", "the SOCKS port of the exit does not answer")
+                    put("error", reason)
                 })
             })
         }.toString()
@@ -2546,9 +2584,19 @@ class YggVpnService : VpnService() {
                 // over the same path the traffic uses. A lost route fails it in
                 // about two seconds, so the slow status request is skipped then:
                 // it would only spend its whole budget on the same dead path.
-                val probeFailed = current.exitActive() && !probeExitPath()
+                val probeError = if (current.exitActive()) probeExitPath() else ""
+                // A timeout while the core still has the exit path is a radio
+                // that is still waking, not a dead exit: every alarm and every
+                // screen wake brings the CPU up before the modem. Only a
+                // missing path in the core turns the missed greeting into an
+                // outage; a refused port is conclusive on its own.
+                val probeCold = probeError.isNotEmpty() && isProbeTimeout(probeError) &&
+                    !exitPathGone(current)
+                val probeFailed = probeError.isNotEmpty() && !probeCold
                 val status = if (probeFailed) {
-                    exitProbeFailureStatus(current)
+                    exitProbeFailureStatus(current, probeError)
+                } else if (probeCold) {
+                    ""
                 } else {
                     try {
                         // The health loop refreshes every configured profile, so

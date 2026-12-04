@@ -811,8 +811,12 @@ class PeerSupervisor(
             if (!exitOnly) topUpLocked(settings, now)
 
             // 4. Nothing is up and there is nothing to swap in: ask the node to
-            //    dial again, at most once every 30 seconds.
-            if (total > 0 && up == 0 && active.isNotEmpty() && now - lastRetryAt > 30_000L) {
+            //    dial again, at most once every 30 seconds. Not in the
+            //    "exit node only" mode: the one link there is the pinned exit,
+            //    and a restart that is running right now has already dialled it.
+            if (!exitOnly && total > 0 && up == 0 && active.isNotEmpty() &&
+                now - lastRetryAt > 30_000L
+            ) {
                 lastRetryAt = now
                 for (state in runtime) {
                     if (state.lastError.isNotBlank()) {
@@ -821,7 +825,7 @@ class PeerSupervisor(
                 }
                 try {
                     node.retryPeersNow()
-                    onLog("WARN", "no peer is up, retrying the whole list")
+                    onLog("WARN", "no peer is up, retrying the configured links")
                 } catch (t: Throwable) {
                     onLog("ERROR", "retry failed: ${t.message}")
                 }

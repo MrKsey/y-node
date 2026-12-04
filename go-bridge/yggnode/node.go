@@ -947,24 +947,27 @@ func (n *Node) WarmExit() {
 	}()
 }
 
-// ProbeExitSocks answers whether the SOCKS port of the active exit accepts a
-// connection right now. Every app connection starts with this dial, so it is
-// the fastest honest verdict about the exit: a lost route fails it in about two
-// seconds, while the status request waits for its whole budget and then reports
-// the same thing.
-func (n *Node) ProbeExitSocks(timeoutMs int) bool {
+// ProbeExitSocks runs one SOCKS greeting against the active exit. An empty
+// string means the port answered; otherwise the text names the failure, so the
+// app can tell a timeout on a cold radio from a refused port. The probe does
+// not write the health state: a greeting that outlives its budget on a waking
+// radio says nothing about the exit.
+func (n *Node) ProbeExitSocks(timeoutMs int) string {
 	n.mu.Lock()
 	manager := n.exit
 	n.mu.Unlock()
 	if manager == nil {
-		return false
+		return "the exit is not configured"
 	}
 	if timeoutMs <= 0 || timeoutMs > 10000 {
 		timeoutMs = int(exitSocksProbeBudget / time.Millisecond)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
-	return manager.probeActiveSOCKS(ctx)
+	if err := manager.probeActiveSOCKS(ctx); err != nil {
+		return err.Error()
+	}
+	return ""
 }
 
 // NotePathWarmup marks the moment the network path starts over. The first

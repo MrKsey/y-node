@@ -79,9 +79,11 @@ const (
 	// tries again.
 	exitCheckBudget = 8 * time.Second
 
-	// exitSocksProbeBudget caps the quick check of the SOCKS port. A route
-	// that is gone fails this dial in about two seconds, while the status
-	// request would wait for its whole budget before saying the same thing.
+	// exitSocksProbeBudget caps the quick check of the SOCKS port. A dead route
+	// fails this dial in about two seconds, while the status request would wait
+	// for its whole budget before saying the same thing. A radio that is still
+	// waking needs longer, so the app treats a timeout on a live path as
+	// inconclusive instead of an outage.
 	exitSocksProbeBudget = 2 * time.Second
 
 	// exitQuietWindow is how long a data-path dial skips an exit that was
@@ -908,26 +910,18 @@ func (m *exitManager) quietExit(id string) bool {
 	return ok && !health.quietUntil.IsZero() && time.Now().Before(health.quietUntil)
 }
 
-// probeActiveSOCKS checks the data path of the selected exit and stores the
-// verdict. A dead route fails the greeting in about two seconds and quiets the
-// exit for every app connection; a working one clears the quiet verdict. The
-// status API is not involved: this is the fast first stage of the health check.
-func (m *exitManager) probeActiveSOCKS(ctx context.Context) bool {
+// probeActiveSOCKS opens the SOCKS port of the selected exit and completes the
+// greeting. It only reports the result: a greeting that outlives its budget on
+// a radio that is still waking says nothing about the exit, so the probe never
+// writes the health state. The status poll and the data path record the real
+// verdicts.
+func (m *exitManager) probeActiveSOCKS(ctx context.Context) error {
 	profiles := m.activeProfiles()
 	if len(profiles) == 0 {
-		return false
+		return errExitUnreachable
 	}
-	profile := profiles[0]
-	started := time.Now()
-	if _, err := m.probeSOCKS(ctx, profile); err != nil {
-		// A check that ran out of its own budget says nothing about the exit.
-		if ctx.Err() == nil {
-			m.markFailure(profile.ID, err)
-		}
-		return false
-	}
-	m.markSuccess(profile.ID, time.Since(started))
-	return true
+	_, err := m.probeSOCKS(ctx, profiles[0])
+	return err
 }
 
 // warnFallback writes one line per outage. The first connection that falls
