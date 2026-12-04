@@ -132,6 +132,14 @@ class YggVpnService : VpnService() {
          *  an outage. The first moments after a connect are a warm-up. */
         private const val EXIT_PATH_SETTLE_MS = 30_000L
 
+        /** Polls that may find an empty path table before the exit is blamed.
+         *  The core keeps a path for a minute without traffic, so a phone that
+         *  slept longer wakes with no path at all: the next packet asks the
+         *  network for the route again, and the answer arrives in a round trip.
+         *  Recreating the link then only restarts the handshake the route needs,
+         *  which is how a healthy exit lost its link on every alarm. */
+        private const val EXIT_PATH_IDLE_POLLS = 2
+
         /** A failed exit poll that ran while its link was younger than this
          *  proves nothing: the status request raced the handshake of a fresh
          *  redial. The verdict is dropped and the poll is repeated instead.
@@ -657,6 +665,12 @@ class YggVpnService : VpnService() {
      *  to the exit. A fresh poll that still finds no path rebuilds the whole
      *  tunnel: the route did not come back with a new link. */
     private var exitPathLinkTried = false
+
+    /** Polls in a row that found an empty path table after a pause. The core
+     *  drops an idle path after a minute, so the first polls after a sleep see
+     *  no route and the next request rebuilds it; only a table that stays
+     *  empty is a lost path. */
+    private var exitPathIdlePolls = 0
 
     /** True once the core state was logged for the current exit session, so
      *  the outage report has a baseline to compare its counters against. */
@@ -2776,6 +2790,7 @@ class YggVpnService : VpnService() {
                 exitHealStage = 0
                 exitAbortedOnce = false
                 exitPathLinkTried = false
+                exitPathIdlePolls = 0
                 exitLinkRestartBackoffMs = EXIT_LINK_RESTART_MS
             }
             // "denied" means the exit answered and refused this client: its
@@ -2822,7 +2837,32 @@ class YggVpnService : VpnService() {
                     )
                     return
                 }
-                var core = ""
+                // The core's own view: a link that stopped receiving, a
+                // session that stopped receiving, or a core that stopped
+                // answering at all are three different failures. The state
+                // query is local and needs no network.
+                val core = coreStats(exitAddress)
+                // An empty path table right after a pause is not a lost route.
+                // The core drops a path after a minute without traffic, so a
+                // phone that slept longer wakes with no route to anyone: the
+                // next packet starts a lookup and the route is back in a round
+                // trip. The first polls after a pause therefore only ask again;
+                // the link is recreated when the table stays empty.
+                val now = SystemClock.elapsedRealtime()
+                val pathLost = now - lastEstablishedAt > EXIT_PATH_SETTLE_MS &&
+                    core.contains("paths 0")
+                if (pathLost && exitPathIdlePolls < EXIT_PATH_IDLE_POLLS) {
+                    exitPathIdlePolls++
+                    exitUnreachableCount = 0
+                    exitHealStage = 0
+                    exitAbortedOnce = false
+                    ConnectionLog.append(
+                        "DEBUG",
+                        "no path to the exit after the pause, asking the network again",
+                    )
+                    requestExitCheckLater()
+                    return
+                }
                 if (exitUnreachableCount == 0) {
                     // One line per outage with every link and its overlay
                     // state: the next report then shows whether the exit link
@@ -2835,18 +2875,13 @@ class YggVpnService : VpnService() {
                     // The counters of the node's own stack tell whether the
                     // answer never arrived or never left the phone.
                     ConnectionLog.append("WARN", internalStackStats())
-                    // The core's own view: a link that stopped receiving, a
-                    // session that stopped receiving, or a core that stopped
-                    // answering at all are three different failures.
-                    core = coreStats(exitAddress)
                     ConnectionLog.append("WARN", core)
-                    // The state query is local: it needs no network, so a
-                    // timeout means the actors of the core itself stopped
-                    // answering. Redialling links cannot help then, and every
-                    // second of the ladder is a second of the apps falling back
-                    // to the direct connection: rebuild the node right away.
+                    // A state query that times out means the actors of the core
+                    // itself stopped answering. Redialling links cannot help
+                    // then, and every second of the ladder is a second of the
+                    // apps falling back to the direct connection: rebuild the
+                    // node right away.
                     if (core.contains("does not answer")) {
-                        val now = SystemClock.elapsedRealtime()
                         if (now - lastCoreRebuildAt < CORE_REBUILD_MIN_MS) {
                             ConnectionLog.append(
                                 "WARN",
@@ -2873,10 +2908,8 @@ class YggVpnService : VpnService() {
                 // while the link restart costs one handshake. An idle client
                 // with no sessions but a live path is not an outage: only the
                 // path is checked.
-                val now = SystemClock.elapsedRealtime()
-                val pathLost = now - lastEstablishedAt > EXIT_PATH_SETTLE_MS &&
-                    core.contains("paths 0")
                 if (pathLost) {
+                    exitPathIdlePolls = 0
                     exitUnreachableCount = 0
                     exitHealStage = 0
                     exitAbortedOnce = false

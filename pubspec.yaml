@@ -1,7 +1,7 @@
 name: y_node
 description: "Y-Node — a Yggdrasil network client for Android."
 publish_to: 'none'
-version: 1.5.61+89
+version: 1.5.62+90
 
 environment:
   sdk: ^3.13.5

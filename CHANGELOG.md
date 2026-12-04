@@ -4,6 +4,12 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.62] — 2026-12-04
+
+### Fixed
+
+- **A path that expired during sleep is no longer a lost exit.** The core drops an idle path after a minute, so the first poll after an alarm woke with an empty path table and the app recreated a healthy link; the app now asks the network for the route again and blames the exit only when the table stays empty after two more polls.
+
 ## [1.5.61] — 2026-12-04
 
 ### Fixed
