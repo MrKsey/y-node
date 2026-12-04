@@ -4,6 +4,12 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.64] — 2026-12-05
+
+### Fixed
+
+- **The keepalive setting now keeps the route to the exit alive.** ironwood drops a path after a minute without traffic and a route request sends nothing, so an idle phone woke with an empty path table and restarted a healthy link; the setting now sends a SOCKS greeting to the exit every N seconds, 0 turns it off and "Save battery" does the same, and the peer links keep their own fixed 25-second keepalive frames.
+
 ## [1.5.63] — 2026-12-05
 
 ### Fixed

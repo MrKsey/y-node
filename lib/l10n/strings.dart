@@ -542,12 +542,12 @@ class L10n {
     'healthCheck': 'Check interval',
     'healthCheckHint':
         'How often the peer list and the latency are re-read from the node',
-    'keepAlive': 'Keepalive',
+    'keepAlive': 'Exit path keepalive',
     'keepAliveHint':
-        'A frame sent over an idle link so the carrier NAT keeps the mapping. '
-        'Without it a silent link is dropped after about a minute and the '
-        'tunnel reconnects. 25 seconds is the recommended value; 0 turns the '
-        'frames off.',
+        'A SOCKS greeting to the exit every N seconds keeps its route in the '
+        'core from expiring after a minute without traffic, so a wake finds '
+        'the exit reachable at once. 0 turns it off, and "Save battery" also '
+        'turns it off.',
     'keepAliveOff': 'Off',
     'sectionStartup': 'Startup',
     'connectOnLaunch': 'Connect on launch',

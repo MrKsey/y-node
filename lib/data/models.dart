@@ -1155,8 +1155,9 @@ class AppSettings {
   final int deadPeerTimeoutSec;
   final int healthCheckSec;
 
-  /// Seconds between keepalive frames on an idle peer link. Zero turns them
-  /// off: the link then only answers the keepalives of the other side.
+  /// Seconds between SOCKS greetings that keep the route to the exit alive
+  /// in the core. Zero turns the greetings off. The peer links send their own
+  /// keepalive frames with a fixed interval and do not use this value.
   final int keepAliveSec;
   final String dnsMode;
   final List<String> dnsServers;

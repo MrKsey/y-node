@@ -181,6 +181,12 @@ class YggVpnService : VpnService() {
          *  restart, when the old three-second budget had already failed. */
         private const val EXIT_LINK_PROBE_TRIES = 5
 
+        /** Seconds between keepalive frames on an idle peer link. The setting
+         *  no longer controls them: the links that carry no traffic still need
+         *  their NAT mapping refreshed, and the value meant for the exit
+         *  greeting must not leave every idle link to be dropped. */
+        private const val PEER_KEEPALIVE_SEC = 25L
+
         /** Minimum gap between two rebuilds that were caused by a silent core.
          *  A stalled core is rare, but a rebuild loop would hide a real network
          *  problem and drain the battery. */
@@ -265,12 +271,12 @@ class YggVpnService : VpnService() {
         }
 
         /**
-         * Applies the keepalive interval to a node that is already running.
-         * The settings page saves the value first; a node that is not up reads
-         * it from the start configuration instead.
+         * Restarts the exit path keepalive after the setting changed. The
+         * loop reads the interval from the prefs on every wait, so the new
+         * value applies at once; a value of zero stops the loop.
          */
-        fun setKeepAlive(seconds: Int) {
-            instance?.applyKeepAlive(seconds)
+        fun setPathKeepAlive(seconds: Int) {
+            instance?.applyPathKeepAlive(seconds)
         }
 
         /** Re-reads the live peer state right away, for the Refresh button. */
@@ -364,6 +370,7 @@ class YggVpnService : VpnService() {
                 // Restart the health loop so a newly enabled exit is checked
                 // right away and a disabled one stops being polled.
                 service.startExitWatch()
+                service.startPathKeepAlive()
                 // The heading names the selected node: repaint it at once
                 // instead of waiting for the next stats tick.
                 service.updateNotification()
@@ -605,6 +612,7 @@ class YggVpnService : VpnService() {
     private var screenMonitor: ScreenStateMonitor? = null
     private var statsThread: Thread? = null
     private var exitWatchThread: Thread? = null
+    private var pathKeepAliveThread: Thread? = null
 
     /** Guards the sleep of the stats loop so a visible window can cut it short. */
     private val statsSleeper = Object()
@@ -1034,6 +1042,7 @@ class YggVpnService : VpnService() {
         exitPathLinkTried = false
         exitBaselineLogged = false
         startExitWatch()
+        startPathKeepAlive()
         goForeground(VpnState.STATUS_CONNECTED, "")
         if (!screenInteractive) {
             scheduleWakeAlarm()
@@ -1053,19 +1062,16 @@ class YggVpnService : VpnService() {
     }
 
     /**
-     * Changes the keepalive interval of the running node. ironwood rearms the
-     * timer of every live link, so the tunnel keeps its session and its exit
-     * registration; a value of zero turns the periodic frames off.
+     * Restarts the exit path keepalive after the setting changed. The loop
+     * reads the interval from the prefs on every wait, so the new value
+     * applies at once; a value of zero stops the loop.
      */
-    private fun applyKeepAlive(seconds: Int) {
-        if (!nodeStarted) return
-        worker.execute {
-            try {
-                node.setKeepAlive(seconds.toLong())
-            } catch (t: Throwable) {
-                ConnectionLog.append("WARN", "keepalive was not applied: ${t.message}")
-            }
+    private fun applyPathKeepAlive(seconds: Int) {
+        if (seconds <= 0) {
+            stopPathKeepAlive()
+            return
         }
+        startPathKeepAlive()
     }
 
     private fun startNode(identity: Identity, peers: List<PeerEntry>): Boolean {
@@ -1074,7 +1080,7 @@ class YggVpnService : VpnService() {
                 append('{')
                 append("\"privateKey\":\"").append(identity.privateKey).append("\",")
                 append("\"mtu\":").append(settings.mtu).append(',')
-                append("\"keepAlive\":").append(settings.keepAliveSec).append(',')
+                append("\"keepAlive\":").append(PEER_KEEPALIVE_SEC).append(',')
                 // The handshake clock keeps its last value here, so a clock
                 // that moves backwards cannot make the node invisible to its
                 // peers after the process is restarted.
@@ -1432,6 +1438,7 @@ class YggVpnService : VpnService() {
     private fun teardown(keepState: Boolean) {
         stopStats()
         stopExitWatch()
+        stopPathKeepAlive()
         cancelWakeAlarm()
         cancelScreenPoll()
         releaseWakeLock()
@@ -2685,6 +2692,64 @@ class YggVpnService : VpnService() {
     private fun stopExitWatch() {
         exitWatchThread?.interrupt()
         exitWatchThread = null
+    }
+
+    /**
+     * Keeps the route to the exit alive with one SOCKS greeting every
+     * `keepAliveSec` seconds.
+     *
+     * ironwood drops a path after a minute without traffic, and a request for
+     * a route sends nothing: only traffic rebuilds the path. An idle phone
+     * therefore wakes with an empty path table and pays a link restart for a
+     * healthy exit. The greeting is the cheapest traffic that crosses the same
+     * path as the public one. The loop sleeps while the CPU is parked, so it
+     * costs nothing in Doze; the wake alarm resumes it. Zero turns the loop
+     * off, and "Save battery" does the same: the greeting is a battery cost,
+     * not a need of the data path.
+     */
+    private fun startPathKeepAlive() {
+        stopPathKeepAlive()
+        if (!isActive || stopping) return
+        val current = prefs.settings()
+        if (current.keepAliveSec <= 0 || current.energySaving || !current.exitActive()) return
+        var self: Thread? = null
+        self = Thread({
+            var failing = false
+            while (isActive && !stopping && pathKeepAliveThread === self) {
+                val now = prefs.settings()
+                if (now.keepAliveSec <= 0 || now.energySaving || !now.exitActive()) break
+                try {
+                    Thread.sleep(now.keepAliveSec * 1000L)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (!isActive || stopping) break
+                val error = probeExitPath()
+                if (error.isEmpty()) {
+                    if (failing) {
+                        failing = false
+                        ConnectionLog.append(
+                            "DEBUG",
+                            "the exit path keepalive works again",
+                        )
+                    }
+                } else if (!failing) {
+                    failing = true
+                    ConnectionLog.append(
+                        "DEBUG",
+                        "the exit path keepalive failed: $error",
+                    )
+                }
+            }
+        }, "ygg-path")
+        pathKeepAliveThread = self
+        self.isDaemon = true
+        self.start()
+    }
+
+    private fun stopPathKeepAlive() {
+        pathKeepAliveThread?.interrupt()
+        pathKeepAliveThread = null
     }
 
     /**

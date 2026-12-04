@@ -526,9 +526,9 @@ class MainActivity : FlutterActivity() {
                 if (key == Prefs.KEY_SETTINGS) {
                     val settings = prefs.settings()
                     ConnectionLog.enabled = settings.logging
-                    // The interval reaches the links of a running node at once;
-                    // a stopped node reads it from the start configuration.
-                    YggVpnService.setKeepAlive(settings.keepAliveSec)
+                    // The interval of the exit path greeting reaches a running
+                    // service at once; a stopped one reads it from the prefs.
+                    YggVpnService.setPathKeepAlive(settings.keepAliveSec)
                 }
                 result.success(null)
             }
