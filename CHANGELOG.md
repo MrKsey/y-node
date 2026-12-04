@@ -4,6 +4,13 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.63] — 2026-12-05
+
+### Fixed
+
+- **A wake with an empty path table recreates the exit link at once instead of asking the network twice.** A path request sends no traffic, so two polls of thirteen seconds found nothing while the core had no route; the link is now recreated right away and the fresh verdict is read five seconds later, which cuts the recovery from forty-six seconds to about fifteen.
+- **A cold radio gets five seconds after the exit link restart before the tunnel is rebuilt.** The exit answered five seconds after a restart that the old three-second probe had already blamed, so the wake rebuilt the whole tunnel for nothing.
+
 ## [1.5.62] — 2026-12-04
 
 ### Fixed

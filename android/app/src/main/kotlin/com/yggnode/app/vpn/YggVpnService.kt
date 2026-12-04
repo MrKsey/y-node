@@ -132,13 +132,11 @@ class YggVpnService : VpnService() {
          *  an outage. The first moments after a connect are a warm-up. */
         private const val EXIT_PATH_SETTLE_MS = 30_000L
 
-        /** Polls that may find an empty path table before the exit is blamed.
-         *  The core keeps a path for a minute without traffic, so a phone that
-         *  slept longer wakes with no path at all: the next packet asks the
-         *  network for the route again, and the answer arrives in a round trip.
-         *  Recreating the link then only restarts the handshake the route needs,
-         *  which is how a healthy exit lost its link on every alarm. */
-        private const val EXIT_PATH_IDLE_POLLS = 2
+        /** How soon the health is confirmed after the exit link was recreated
+         *  because the core had no path to the exit. The link handshake takes
+         *  about a second and the path follows it, so the ten-second stage
+         *  pause would only keep the card on "Degraded" for nothing. */
+        private const val EXIT_PATH_RECHECK_MS = 5_000L
 
         /** A failed exit poll that ran while its link was younger than this
          *  proves nothing: the status request raced the handshake of a fresh
@@ -171,6 +169,17 @@ class YggVpnService : VpnService() {
          *  anything: the handshake is a few round trips on a radio that may
          *  itself be waking up. */
         private const val OVERLAY_PROBE_SETTLE_MS = 1_500L
+
+        /** How long one wait of the post-restart exit probe lasts. The radio of
+         *  a sleeping phone comes up after the CPU, so the fresh link may need
+         *  several seconds before the exit answers; a probe that gives up after
+         *  three seconds rebuilds the tunnel over a healthy exit. */
+        private const val EXIT_LINK_PROBE_STEP_MS = 1_000L
+
+        /** How many waits the post-restart exit probe gets: five seconds in
+         *  total. The log shows the exit answering five seconds after the
+         *  restart, when the old three-second budget had already failed. */
+        private const val EXIT_LINK_PROBE_TRIES = 5
 
         /** Minimum gap between two rebuilds that were caused by a silent core.
          *  A stalled core is rare, but a rebuild loop would hide a real network
@@ -665,12 +674,6 @@ class YggVpnService : VpnService() {
      *  to the exit. A fresh poll that still finds no path rebuilds the whole
      *  tunnel: the route did not come back with a new link. */
     private var exitPathLinkTried = false
-
-    /** Polls in a row that found an empty path table after a pause. The core
-     *  drops an idle path after a minute, so the first polls after a sleep see
-     *  no route and the next request rebuilds it; only a table that stays
-     *  empty is a lost path. */
-    private var exitPathIdlePolls = 0
 
     /** True once the core state was logged for the current exit session, so
      *  the outage report has a baseline to compare its counters against. */
@@ -1855,8 +1858,8 @@ class YggVpnService : VpnService() {
                     // races it would blame the exit for the wake and rebuild the
                     // tunnel.
                     var alive = false
-                    for (attempt in 0 until 2) {
-                        sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
+                    for (attempt in 0 until EXIT_LINK_PROBE_TRIES) {
+                        sleepQuietly(EXIT_LINK_PROBE_STEP_MS)
                         if (probeExitPath().isEmpty()) {
                             alive = true
                             break
@@ -2790,7 +2793,6 @@ class YggVpnService : VpnService() {
                 exitHealStage = 0
                 exitAbortedOnce = false
                 exitPathLinkTried = false
-                exitPathIdlePolls = 0
                 exitLinkRestartBackoffMs = EXIT_LINK_RESTART_MS
             }
             // "denied" means the exit answered and refused this client: its
@@ -2842,27 +2844,16 @@ class YggVpnService : VpnService() {
                 // answering at all are three different failures. The state
                 // query is local and needs no network.
                 val core = coreStats(exitAddress)
-                // An empty path table right after a pause is not a lost route.
                 // The core drops a path after a minute without traffic, so a
-                // phone that slept longer wakes with no route to anyone: the
-                // next packet starts a lookup and the route is back in a round
-                // trip. The first polls after a pause therefore only ask again;
-                // the link is recreated when the table stays empty.
+                // phone that slept longer wakes with an empty path table. A
+                // path request alone sends nothing and finds nothing: only
+                // traffic rebuilds the route, and an idle client makes none.
+                // The empty table is therefore treated as a lost route right
+                // away; the link restart below costs one handshake and gives
+                // the core a fresh route in seconds.
                 val now = SystemClock.elapsedRealtime()
                 val pathLost = now - lastEstablishedAt > EXIT_PATH_SETTLE_MS &&
                     core.contains("paths 0")
-                if (pathLost && exitPathIdlePolls < EXIT_PATH_IDLE_POLLS) {
-                    exitPathIdlePolls++
-                    exitUnreachableCount = 0
-                    exitHealStage = 0
-                    exitAbortedOnce = false
-                    ConnectionLog.append(
-                        "DEBUG",
-                        "no path to the exit after the pause, asking the network again",
-                    )
-                    requestExitCheckLater()
-                    return
-                }
                 if (exitUnreachableCount == 0) {
                     // One line per outage with every link and its overlay
                     // state: the next report then shows whether the exit link
@@ -2909,7 +2900,6 @@ class YggVpnService : VpnService() {
                 // with no sessions but a live path is not an outage: only the
                 // path is checked.
                 if (pathLost) {
-                    exitPathIdlePolls = 0
                     exitUnreachableCount = 0
                     exitHealStage = 0
                     exitAbortedOnce = false
@@ -2928,7 +2918,10 @@ class YggVpnService : VpnService() {
                             if (pinned.isEmpty()) return@execute
                             sup.restartLinks(pinned, "the exit path is gone")
                         }
-                        requestExitCheckLater()
+                        // The fresh link is the route: the verdict of the next
+                        // poll is read as soon as the handshake settles instead
+                        // of after the pause of the ladder.
+                        requestExitCheckLater(EXIT_PATH_RECHECK_MS)
                         return
                     }
                     exitPathLinkTried = false
@@ -3009,7 +3002,7 @@ class YggVpnService : VpnService() {
     }
 
     /** Asks for one health poll after the stage pause of the recovery ladder. */
-    private fun requestExitCheckLater() {
+    private fun requestExitCheckLater(delayMs: Long = EXIT_HEAL_STAGE_MS + 3_000L) {
         // The pause plus the budget of the poll that follows it: without the
         // lock the CPU parks after the last write, and the verdict of the fresh
         // link waits for the next five-minute slot, which is exactly the delay
@@ -3019,12 +3012,12 @@ class YggVpnService : VpnService() {
             mainHandler.removeCallbacks(releaseWakeLockRunnable)
             mainHandler.postDelayed(
                 releaseWakeLockRunnable,
-                EXIT_HEAL_STAGE_MS + EXIT_CHECK_MS + 2_000L,
+                delayMs + EXIT_CHECK_MS + 2_000L,
             )
         }
         mainHandler.postDelayed(
             { if (isActive && !stopping) requestExitCheck() },
-            EXIT_HEAL_STAGE_MS + 3_000L,
+            delayMs,
         )
     }
 
