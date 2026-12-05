@@ -648,7 +648,7 @@ class AppState extends ChangeNotifier {
         !_exitCheckedOnConnect &&
         settings.exitActive) {
       _exitCheckedOnConnect = true;
-      unawaited(checkExitProfiles());
+      unawaited(checkExitProfiles(heal: false));
     }
     if (next.isConnected && appliedExitSignature.isEmpty) {
       appliedExitSignature = _exitSignatureOf(settings);
@@ -2094,7 +2094,11 @@ class AppState extends ChangeNotifier {
     return status;
   }
 
-  Future<ExitStatus?> checkExitProfiles() async {
+  /// Checks the selected exit profile. [heal] lets a failed check recreate the
+  /// peer links; the automatic check that runs when the tunnel comes up passes
+  /// false, because a fresh tunnel is still handshaking its exit session and a
+  /// timeout there would restart the links it is waiting for.
+  Future<ExitStatus?> checkExitProfiles({bool heal = true}) async {
     if (checkingExit || !snapshot.isConnected) return null;
     checkingExit = true;
     notifyListeners();
@@ -2105,6 +2109,7 @@ class AppState extends ChangeNotifier {
       final status = await Native.checkExitProfiles(
         profileId: settings.exitActiveProfile?.id ?? '',
         timeoutMs: 8000,
+        heal: heal,
       );
       if (status != null) {
         _adoptExitStatus(status);

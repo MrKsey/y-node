@@ -119,9 +119,12 @@ class YggVpnService : VpnService() {
         private const val EXIT_CHECK_MS = 8_000L
 
         /** Budget of the fast first stage of the exit check: one SOCKS greeting
-         *  over the same path the traffic uses. A lost route fails it in about
-         *  two seconds, while the status request waits its whole budget. */
-        private const val EXIT_SOCKS_PROBE_MS = 2_000L
+         *  over the same path the traffic uses. A lost route fails it quickly,
+         *  while the status request waits its whole budget. It stays above two
+         *  seconds: the first dial after a Doze wake crosses five hops while the
+         *  radio is still waking, and a budget that short turned a slow wake
+         *  into an outage and restarted the link the apps were using. */
+        private const val EXIT_SOCKS_PROBE_MS = 4_000L
 
         /** The first wait after an exit link was recreated, and the cap it
          *  doubles up to while the exit stays unreachable. A node that is
@@ -391,13 +394,16 @@ class YggVpnService : VpnService() {
          *  An empty id selects the active profile. A profile that does not
          *  answer gets the same link heal a wake does, in the background: the
          *  button returns the answer of this moment instead of waiting for a
-         *  handshake it did not ask for. */
-        fun checkExitProfiles(profileId: String, timeoutMs: Int): String {
+         *  handshake it did not ask for. The automatic check that runs when the
+         *  tunnel comes up passes heal = false: it only picks up the resolver
+         *  the exit publishes, and a fresh tunnel is still handshaking its exit
+         *  session, so a timeout there says nothing about the links. */
+        fun checkExitProfiles(profileId: String, timeoutMs: Int, heal: Boolean = true): String {
             val service = instance
                 ?: return """{"error":"the tunnel is not running"}"""
             return try {
                 val raw = service.node.checkExitProfile(profileId, timeoutMs.toLong())
-                service.healExitOnDemand(raw, profileId)
+                if (heal) service.healExitOnDemand(raw, profileId)
                 raw
             } catch (t: Throwable) {
                 ConnectionLog.append("WARN", "exit check failed: ${t.message}")
@@ -2588,6 +2594,17 @@ class YggVpnService : VpnService() {
         statsThread = null
     }
 
+    /** A status poll of every configured profile. The health loop refreshes the
+     *  whole list so the profile page shows the state of each node; the checks
+     *  run in parallel with one budget each, so a silent node cannot delay the
+     *  answer of the active one. */
+    private fun pollExitProfiles(): String = try {
+        node.checkExitProfiles(EXIT_CHECK_MS)
+    } catch (t: Throwable) {
+        ConnectionLog.append("WARN", "exit health check failed: ${t.message}")
+        ""
+    }
+
     /**
      * Keeps the exit profile health fresh. The bridge only knows a profile is
      * reachable after a connection went through it or after its status API was
@@ -2624,17 +2641,18 @@ class YggVpnService : VpnService() {
                 }
                 // The fast first stage: one SOCKS greeting to the active exit
                 // over the same path the traffic uses. A lost route fails it in
-                // about two seconds, so the slow status request is skipped then:
-                // it would only spend its whole budget on the same dead path.
+                // about two seconds, so the status request is skipped while the
+                // path table says the route is gone: it would only spend its
+                // whole budget on the same dead path.
                 val probeError = if (current.exitActive()) probeExitPath() else ""
                 // A timeout while the core still has the exit path is a radio
                 // that is still waking, not a dead exit: every alarm and every
                 // screen wake brings the CPU up before the modem. One such miss
-                // is repeated after a short pause; a second one in a row is a
-                // verdict, because by then the CPU has been up for seconds and
-                // the modem had its chance. Without the repeat every alarm
-                // dismissed the miss as a cold radio and the exit stayed dead
-                // for the whole screen-off stretch.
+                // is repeated after a short pause; the next miss is answered by
+                // the status poll, which has a wider budget and goes through the
+                // exit session the apps already use. Without the repeat every
+                // alarm dismissed the miss as a cold radio and the exit stayed
+                // dead for the whole screen-off stretch.
                 val probeTimeout = probeError.isNotEmpty() && isProbeTimeout(probeError)
                 val probeCold = probeTimeout && !exitPathGone(current) && !exitColdOnce
                 if (probeCold) {
@@ -2649,20 +2667,25 @@ class YggVpnService : VpnService() {
                 }
                 val probeFailed = probeError.isNotEmpty() && !probeCold
                 val status = if (probeFailed) {
-                    exitProbeFailureStatus(current, probeError)
+                    if (exitPathGone(current)) {
+                        // The core itself has no route to the exit: the probe
+                        // and the path table agree, and the link has to be
+                        // recreated now.
+                        exitProbeFailureStatus(current, probeError)
+                    } else {
+                        // The probe opens a new connection, and a fresh dial
+                        // after a wake can outlive its two-second budget while
+                        // the exit session that carries the traffic is still
+                        // alive. The status poll is the authoritative answer: it
+                        // has a wider budget and fails only when the exit really
+                        // does not answer. Without this, a slow wake restarted
+                        // the exit link and dropped every stream of the apps.
+                        pollExitProfiles()
+                    }
                 } else if (probeCold) {
                     ""
                 } else {
-                    try {
-                        // The health loop refreshes every configured profile, so
-                        // the profile page shows the state of the whole list. The
-                        // checks run in parallel with one budget each, so a silent
-                        // node cannot delay the answer of the active one.
-                        node.checkExitProfiles(EXIT_CHECK_MS)
-                    } catch (t: Throwable) {
-                        ConnectionLog.append("WARN", "exit health check failed: ${t.message}")
-                        ""
-                    }
+                    pollExitProfiles()
                 }
                 noteExitHealth(status, probeFailed)
                 pushStats()

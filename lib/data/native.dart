@@ -200,15 +200,21 @@ class Native {
   /// Asks the selected exit profile's status API whether this node is allowed.
   /// An empty [profileId] means the active profile: the card checks the node
   /// that carries traffic, not every profile the user stored.
+  ///
+  /// A failed check heals the peer links unless [heal] is false. The automatic
+  /// check that runs when the tunnel comes up passes false: a fresh tunnel is
+  /// still handshaking its exit session, and a timeout there proves nothing.
   static Future<ExitStatus?> checkExitProfiles({
     String profileId = '',
     int timeoutMs = 8000,
+    bool heal = true,
   }) async {
     try {
       final raw = await _vpn
           .invokeMethod<String>('checkExit', {
             'profileId': profileId,
             'timeoutMs': timeoutMs,
+            'heal': heal,
           })
           .timeout(
             Duration(milliseconds: timeoutMs + 6000),

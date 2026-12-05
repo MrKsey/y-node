@@ -4,6 +4,13 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.71] — 2026-12-05
+
+### Fixed
+
+- **A slow wake no longer restarts the exit link.** The fast greeting had a two-second budget, and after a Doze wake the first dial crosses five hops while the radio is still waking, so two misses in a row counted as an outage and the link was recreated while the exit session that carried the traffic was alive; the budget is now four seconds, and a miss with a present exit path is answered by the status poll instead of a synthetic verdict.
+- **The automatic exit check on connect no longer heals the links.** The check that picks up the resolver the exit publishes ran 20 seconds after connect, while the exit session was still handshaking, and a timeout there restarted every peer link; it now only reads the status, and the link heal stays with the explicit "Check now" button.
+
 ## [1.5.70] — 2026-12-05
 
 ### Fixed

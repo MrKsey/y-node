@@ -263,8 +263,12 @@ class MainActivity : FlutterActivity() {
                 // An empty id means "the active profile": the card checks the
                 // node that carries traffic, not every profile the user stored.
                 val profileId = call.argument<String>("profileId") ?: ""
+                // The automatic check that runs when the tunnel comes up does
+                // not heal links: a fresh tunnel is still handshaking its exit
+                // session, and a timeout there says nothing about the links.
+                val heal = call.argument<Boolean>("heal") ?: true
                 worker.execute {
-                    val json = YggVpnService.checkExitProfiles(profileId, timeout)
+                    val json = YggVpnService.checkExitProfiles(profileId, timeout, heal)
                     mainHandler.post { result.success(json) }
                 }
             }
