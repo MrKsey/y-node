@@ -814,7 +814,10 @@ class PeerSupervisor(
             //    dial again, at most once every 30 seconds. Not in the
             //    "exit node only" mode: the one link there is the pinned exit,
             //    and a restart that is running right now has already dialled it.
-            if (!exitOnly && total > 0 && up == 0 && active.isNotEmpty() &&
+            //    A link that was just added is still handshaking, so the first
+            //    seconds of a connect must not read as a dead list.
+            val fresh = active.any { now - (addedAt[it.uri] ?: 0L) < STARTUP_GRACE_MS }
+            if (!exitOnly && total > 0 && up == 0 && active.isNotEmpty() && !fresh &&
                 now - lastRetryAt > 30_000L
             ) {
                 lastRetryAt = now
@@ -1039,6 +1042,10 @@ class PeerSupervisor(
 
         /** How long a freshly added peer may stay down before it is replaced. */
         private const val GRACE_MS = 90 * 1000L
+
+        /** The first seconds after a connect: every link was just added and is
+         *  still handshaking, so "nothing is up" says nothing yet. */
+        private const val STARTUP_GRACE_MS = 5_000L
 
         /** How long a link may report `up` with no overlay latency before it is
          *  treated as dead. The core keeps the TCP socket open after ironwood

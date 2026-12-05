@@ -2725,6 +2725,16 @@ class YggVpnService : VpnService() {
                 }
                 if (!isActive || stopping) break
                 val error = probeExitPath()
+                // A greeting that outlives its two-second budget while the
+                // screen is off and the core still holds the exit path is a
+                // radio that is still waking after Doze, not a broken route:
+                // the exit watch uses the same rule. It is not a verdict, so
+                // neither a failure nor a recovery is written to the log.
+                if (error.isNotEmpty() && !screenInteractive &&
+                    isProbeTimeout(error) && !exitPathGone(now)
+                ) {
+                    continue
+                }
                 if (error.isEmpty()) {
                     if (failing) {
                         failing = false

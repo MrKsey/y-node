@@ -4,6 +4,13 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.66] — 2026-12-05
+
+### Fixed
+
+- **A fresh connect no longer looks like a dead peer list.** The supervisor's first tick ran before the links finished their handshake and logged "no peer is up, retrying the configured links"; a link younger than five seconds now leaves the retry alone.
+- **A cold radio after Doze is no longer logged as a failed exit keepalive.** A greeting that outlives its two-second budget while the screen is off and the core still holds the exit path is the modem waking up, not a broken route, so the keepalive thread stays quiet instead of writing "failed" and "works again" around a sleep.
+
 ## [1.5.65] — 2026-12-05
 
 ### Fixed
