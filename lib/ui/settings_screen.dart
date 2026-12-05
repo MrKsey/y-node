@@ -101,6 +101,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 min: 0,
                 max: 300,
                 divisions: 60,
+                enabled: settings.exitActive,
                 display: settings.keepAliveSec == 0
                     ? l10n.t('keepAliveOff')
                     : '${settings.keepAliveSec} ${l10n.t('seconds')}',
@@ -406,11 +407,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
               SwitchListTile(
                 value: settings.screenOffExitOnly,
                 secondary: const Icon(Icons.vpn_lock_rounded),
-                onChanged: (value) =>
-                    save(settings.copyWith(screenOffExitOnly: value)),
+                onChanged: settings.exitActive
+                    ? (value) =>
+                          save(settings.copyWith(screenOffExitOnly: value))
+                    : null,
                 title: Text(l10n.t('screenOffExitOnly')),
                 subtitle: Text(
-                  l10n.t('screenOffExitOnlyHint'),
+                  settings.exitActive
+                      ? l10n.t('screenOffExitOnlyHint')
+                      : l10n.t('exitOptionsNeedExit'),
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
@@ -1007,6 +1012,7 @@ class _SliderTile extends StatefulWidget {
     required this.display,
     required this.onChanged,
     this.hint,
+    this.enabled = true,
   });
 
   final String label;
@@ -1017,6 +1023,7 @@ class _SliderTile extends StatefulWidget {
   final int divisions;
   final String display;
   final void Function(double value) onChanged;
+  final bool enabled;
 
   @override
   State<_SliderTile> createState() => _SliderTileState();
@@ -1053,11 +1060,15 @@ class _SliderTileState extends State<_SliderTile> {
             min: widget.min,
             max: widget.max,
             divisions: widget.divisions,
-            onChanged: (next) => setState(() => _dragging = next),
-            onChangeEnd: (next) {
-              setState(() => _dragging = null);
-              widget.onChanged(next);
-            },
+            onChanged: widget.enabled
+                ? (next) => setState(() => _dragging = next)
+                : null,
+            onChangeEnd: widget.enabled
+                ? (next) {
+                    setState(() => _dragging = null);
+                    widget.onChanged(next);
+                  }
+                : null,
           ),
           if (widget.hint != null)
             Padding(

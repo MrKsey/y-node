@@ -31,6 +31,9 @@ func configDefaults() Option {
 		c.bloomTransform = func(key ed25519.PublicKey) ed25519.PublicKey { return key }
 		c.pathNotify = func(key ed25519.PublicKey) {}
 		c.pathTimeout = time.Minute
+		if d := PathTimeoutOverride(); d > 0 {
+			c.pathTimeout = d
+		}
 		c.pathThrottle = time.Second
 	}
 }

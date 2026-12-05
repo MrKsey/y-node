@@ -4,6 +4,13 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.65] — 2026-12-05
+
+### Fixed
+
+- **The route to the exit survives a sleep in Doze.** ironwood dropped a path after a minute without traffic, and a phone in Doze does not run the keepalive probe on schedule, so every wake started with an empty path table and a rebuilt exit link; the bundled ironwood now keeps a path for fifteen minutes, which covers the gaps between the system wakeups while a really dead route is still caught by the exit probe.
+- **The exit-only options are disabled without an exit node.** The keepalive slider and "Keep only the exit node with the screen off" are greyed out and explain that they need an exit node instead of silently doing nothing.
+
 ## [1.5.64] — 2026-12-05
 
 ### Fixed

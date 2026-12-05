@@ -547,8 +547,10 @@ class L10n {
         'A SOCKS greeting to the exit every N seconds keeps its route in the '
         'core from expiring after a minute without traffic, so a wake finds '
         'the exit reachable at once. 0 turns it off, and "Save battery" also '
-        'turns it off.',
+        'turns it off. Needs an exit node.',
     'keepAliveOff': 'Off',
+    'exitOptionsNeedExit':
+        'Needs an exit node: choose one on the Exit node screen.',
     'sectionStartup': 'Startup',
     'connectOnLaunch': 'Connect on launch',
     'connectOnLaunchHint': 'Turn the tunnel on when the app opens',

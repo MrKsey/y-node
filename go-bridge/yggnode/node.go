@@ -306,6 +306,13 @@ func (n *Node) Start(cfgJSON string) error {
 	// layer of ironwood, so the interval is set there directly. A zero value
 	// resets the previous interval of a stopped node.
 	iwn.SetPeerKeepAliveInterval(time.Duration(sc.KeepAlive) * time.Second)
+	// A phone in Doze does not run the keepalive probe on schedule, and the
+	// system wakes it up only every few minutes. The upstream one-minute path
+	// timeout deleted the exit route between two wakes, so every wake began
+	// with "no exit path" and a rebuilt link. Fifteen minutes cover the gaps
+	// between the wakeups; a path that is really dead is caught by the exit
+	// probe, which rebuilds the link and drops the stale routes with it.
+	iwn.SetPathTimeout(15 * time.Minute)
 
 	c, err := core.New(nc.Certificate, n.logger, opts...)
 	if err != nil {
