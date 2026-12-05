@@ -108,6 +108,11 @@ class YggVpnService : VpnService() {
          *  plenty to tell a dead path from a dead exit. */
         private const val EXIT_SILENT_POLL_LIMIT = 8
 
+        /** Gap before the repeated greeting of a cold probe. The first greeting
+         *  of an alarm races the modem, and a second look a few seconds later
+         *  costs one datagram instead of the whole five-minute slot. */
+        private const val EXIT_COLD_RECHECK_MS = 3_000L
+
         /** Budget of one status request in the health loop. The Go bridge caps
          *  a single profile at the same value, so a silent exit cannot hold the
          *  loop for the sum of every profile. */
@@ -665,6 +670,11 @@ class YggVpnService : VpnService() {
      *  when the handshake is torn down locally, which is not a silent exit:
      *  one such poll is repeated, a second one is counted as a failure. */
     private var exitAbortedOnce = false
+
+    /** True when the last poll found the greeting timed out while the core
+     *  still had the exit path. That is the radio waking up, not a dead exit,
+     *  and the poll is repeated once; a second miss in a row is a verdict. */
+    private var exitColdOnce = false
 
     /** Earliest time the exit link may be recreated again, elapsed-realtime
      *  millis. A node that is really offline must not be redialled every poll. */
@@ -2619,11 +2629,24 @@ class YggVpnService : VpnService() {
                 val probeError = if (current.exitActive()) probeExitPath() else ""
                 // A timeout while the core still has the exit path is a radio
                 // that is still waking, not a dead exit: every alarm and every
-                // screen wake brings the CPU up before the modem. Only a
-                // missing path in the core turns the missed greeting into an
-                // outage; a refused port is conclusive on its own.
-                val probeCold = probeError.isNotEmpty() && isProbeTimeout(probeError) &&
-                    !exitPathGone(current)
+                // screen wake brings the CPU up before the modem. One such miss
+                // is repeated after a short pause; a second one in a row is a
+                // verdict, because by then the CPU has been up for seconds and
+                // the modem had its chance. Without the repeat every alarm
+                // dismissed the miss as a cold radio and the exit stayed dead
+                // for the whole screen-off stretch.
+                val probeTimeout = probeError.isNotEmpty() && isProbeTimeout(probeError)
+                val probeCold = probeTimeout && !exitPathGone(current) && !exitColdOnce
+                if (probeCold) {
+                    exitColdOnce = true
+                    ConnectionLog.append(
+                        "DEBUG",
+                        "the exit probe timed out while its path is present, rechecking",
+                    )
+                    requestExitCheckLater(EXIT_COLD_RECHECK_MS)
+                } else if (probeTimeout || probeError.isEmpty()) {
+                    exitColdOnce = false
+                }
                 val probeFailed = probeError.isNotEmpty() && !probeCold
                 val status = if (probeFailed) {
                     exitProbeFailureStatus(current, probeError)
@@ -2671,6 +2694,9 @@ class YggVpnService : VpnService() {
                 // five-minute slot as the supervisor.
                 val base = current.healthCheckSec.coerceIn(5, 120) * 1000L
                 val sleep = when {
+                    // The repeated look of a cold probe is already posted with
+                    // its own wake lock: this thread only has to meet it there.
+                    probeCold -> EXIT_COLD_RECHECK_MS
                     shortRetry -> EXIT_SILENT_RECHECK_MS
                     // The same slot as the supervisor: the exit keeps forwarding
                     // without the poll, so this only refreshes its health.

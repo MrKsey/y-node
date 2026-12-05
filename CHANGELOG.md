@@ -4,6 +4,14 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.70] — 2026-12-05
+
+### Fixed
+
+- **A closed connection no longer marks the exit unreachable.** A browser or an app that cancels a connection while it is still being opened left the exit marked as dead for twenty seconds, so every following request went around it and hit a blocked destination; the cancelled dial is now the caller's verdict and changes nothing.
+- **A missing `.ygg` name or a `.onion` lookup is no longer a resolver warning.** The exit resolver answering "no such name" was read as "the resolver is unavailable", which sent the query to the local network and wrote a warning per lookup; the answer is now returned as it is.
+- **An alarm no longer dismisses a dead exit as a cold radio.** A greeting that timed out while the core still had the exit path was treated as the modem waking up and the poll waited for the next five-minute slot, which left the exit dead for a whole screen-off stretch; the poll is now repeated after three seconds, and only a second miss counts as a failure.
+
 ## [1.5.69] — 2026-12-05
 
 ### Fixed

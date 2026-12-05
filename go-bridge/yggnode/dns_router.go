@@ -231,7 +231,11 @@ func (r *dnsRouter) resolveOrdinary(ctx context.Context, query []byte) ([]byte, 
 		exitCtx, exitCancel := context.WithTimeout(ctx, dnsStageTimeout)
 		response := raceResolvers(exitCtx, cfg.DNS, query, r.queryExit, r.log, "exit")
 		exitCancel()
-		if dnsUsable(response) {
+		// "No such name" from the exit resolvers is a real answer: the name does
+		// not exist. Treating it as a failure sent the query to the local
+		// network (a leak the exit is meant to prevent) and wrote one warning
+		// per lookup for every .onion and _https challenge name.
+		if dnsUsable(response) || dnsRcode(response) == dnsRcodeNameError {
 			return response, true
 		}
 		if len(response) > 0 {

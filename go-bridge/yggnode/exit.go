@@ -586,6 +586,13 @@ func (m *exitManager) DialContext(ctx context.Context, network, address string) 
 			default:
 				m.markReachable(profile.ID, time.Since(started), err)
 			}
+		} else if errors.Is(err, context.Canceled) {
+			// The app closed the connection while the dial was in flight. That
+			// is the caller's verdict, not the exit's: recording it would put a
+			// working exit into a quiet window and send every following
+			// connection of the next seconds to the direct path, which on a
+			// censored network is a dead end.
+			return nil, err
 		} else {
 			m.markFailure(profile.ID, err)
 		}
@@ -593,6 +600,9 @@ func (m *exitManager) DialContext(ctx context.Context, network, address string) 
 
 	if destinationErr != nil {
 		return nil, destinationErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	cfg := m.config()
 	if cfg.FallbackDirect {
