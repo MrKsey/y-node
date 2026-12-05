@@ -1813,6 +1813,14 @@ class YggVpnService : VpnService() {
             val sup = supervisor
             if (sup != null) {
                 val current = prefs.settings()
+                // The routes of the core were built before the sleep. A route
+                // that went through a link the sleep dropped is not marked
+                // broken, it just stops answering, and the DNS check and the
+                // web directory stay dead until it expires. The table is
+                // dropped before the probe, so the probe itself and every
+                // request after it start from a fresh lookup instead of running
+                // into a stale route.
+                node.resetPaths()
                 if (current.exitActive()) {
                     // The SOCKS greeting of the exit is the fastest honest check
                     // of the path the traffic uses. A wake brings the CPU up
@@ -1840,21 +1848,12 @@ class YggVpnService : VpnService() {
                             "the exit answers after $reason, keeping the peer links",
                         )
                         sup.setExitOnly(false)
-                        // The routes of the core were built before the sleep.
-                        // The one to the exit still carries traffic, but a route
-                        // to any other node may point at a link the sleep
-                        // dropped: it is not marked broken, it just stops
-                        // answering, and the DNS check and the web directory
-                        // stay dead until it expires. Dropping the table now
-                        // makes the next request find a fresh route.
-                        node.resetPaths()
                         return@execute
                     }
                     // The peers dropped by the "exit node only" mode are
                     // restored first: a restore dials them afresh, and
                     // restarting a fresh link would only cancel it again.
                     sup.setExitOnly(false)
-                    node.resetPaths()
                     val peers = sup.currentPeers()
                     val pinned = peers.filter { it.pinned }
                     ConnectionLog.append(
@@ -1902,7 +1901,6 @@ class YggVpnService : VpnService() {
                         "the overlay answers after $reason, keeping the peer links",
                     )
                     sup.setExitOnly(false)
-                    node.resetPaths()
                     return@execute
                 }
                 // The peers dropped by the "exit node only" mode are restored
@@ -1910,7 +1908,6 @@ class YggVpnService : VpnService() {
                 // link would only cancel it again.
                 val kept = sup.currentPeers()
                 sup.setExitOnly(false)
-                node.resetPaths()
                 sup.restartLinks(kept, reason)
             }
             healOverlay(reason)

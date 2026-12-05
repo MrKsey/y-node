@@ -95,6 +95,7 @@ type internalNet struct {
 	// did not answer" or "the stack never got the answer": without these the
 	// two look the same from the app.
 	recvPackets   atomic.Uint64
+	addrPackets   atomic.Uint64
 	ownedPackets  atomic.Uint64
 	injectPackets atomic.Uint64
 	dialTries     atomic.Uint64
@@ -263,6 +264,16 @@ func (t *internalNet) owns(packet []byte) bool {
 	return false
 }
 
+// addressedToUs reports whether the packet is addressed to the node itself.
+// The counter built on it separates "the answer never arrived" from "the answer
+// arrived in a shape owns() did not recognise": both look like a dead resolver.
+func (t *internalNet) addressedToUs(packet []byte) bool {
+	if len(packet) < 40 || packet[0]>>4 != 6 {
+		return false
+	}
+	return tcpip.AddrFromSlice(packet[24:40]).Equal(t.addr)
+}
+
 func (t *internalNet) portOwned(port uint16) bool {
 	return port >= internalPortBase && port < internalPortBase+internalPortCount
 }
@@ -409,8 +420,8 @@ func (t *internalNet) statsLine() string {
 		last = "none"
 	}
 	return fmt.Sprintf(
-		"stack: recv %d, owned %d, injected %d, dials %d failed %d, last dial error: %s",
-		t.recvPackets.Load(), t.ownedPackets.Load(), t.injectPackets.Load(),
+		"stack: recv %d, addr %d, owned %d, injected %d, dials %d failed %d, last dial error: %s",
+		t.recvPackets.Load(), t.addrPackets.Load(), t.ownedPackets.Load(), t.injectPackets.Load(),
 		t.dialTries.Load(), t.dialFails.Load(), last,
 	)
 }
@@ -497,13 +508,18 @@ names:
 	for _, name := range checkDNSNames {
 		result.Name = name
 		query := dnsQuery(0x5947, name, 28) // AAAA
+		var transportErr error
 		for _, via := range []string{"udp", "tcp"} {
 			started := time.Now()
 			reply, err := queryDNS(inner, via, server, query, timeout)
 			if err != nil {
-				// The server does not answer at all: another name will not help.
-				result.Error = err.Error()
-				break names
+				// One lost datagram says nothing about the server: the query is
+				// repeated over TCP before the resolver is declared dead. A
+				// phone that just woke up loses the first UDP packet while the
+				// overlay builds the route, and the old code reported the
+				// resolver as unreachable on that single miss.
+				transportErr = err
+				continue
 			}
 			if len(reply) < 12 || binary.BigEndian.Uint16(reply[0:2]) != 0x5947 {
 				result.Error = "bad DNS reply"
@@ -535,6 +551,11 @@ names:
 			result.Ms = float64(time.Since(started).Microseconds()) / 1000.0
 			result.Error = ""
 			return result
+		}
+		if transportErr != nil {
+			// Neither UDP nor TCP reached the server: another name will not help.
+			result.Error = transportErr.Error()
+			break names
 		}
 	}
 	if result.Error == "" {

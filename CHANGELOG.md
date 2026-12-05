@@ -4,6 +4,14 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.68] — 2026-12-05
+
+### Fixed
+
+- **The route reset no longer blames the exit it just verified.** The wake reset the route table after the exit probe, so the health loop saw an empty table and recreated a link that had answered a second earlier; the table is dropped before the probe, and the probe itself starts from a fresh lookup.
+- **A lost DNS datagram is retried over TCP instead of marking the resolver dead.** The check declared a public resolver unreachable after one lost UDP packet while the overlay was still building its route; it now repeats the query over TCP, so the red mark needs a real failure.
+- **A red resolver is checked again in a couple of minutes.** The first check after a wake can miss the answer while the route is being built, and the red mark used to stay until the tunnel was restarted; a failed check now schedules a repeat while the window is open.
+
 ## [1.5.67] — 2026-12-05
 
 ### Fixed

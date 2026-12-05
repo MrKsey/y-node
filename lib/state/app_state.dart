@@ -198,6 +198,12 @@ class AppState extends ChangeNotifier {
   bool _dnsVerified = false;
   bool _dnsScheduled = false;
 
+  /// Repeats the health check while a resolver is still red. A check that ran
+  /// right after a wake can miss the answer while the overlay is still building
+  /// the route; without a repeat the red mark would stay until the tunnel is
+  /// restarted, which is exactly what the user saw.
+  Timer? _dnsRetry;
+
   /// When the tunnel first became able to carry DNS. The check waits a few
   /// seconds from this moment: the node reports "connected" before the gVisor
   /// stack and the first peer are really ready to resolve a name.
@@ -563,6 +569,8 @@ class AppState extends ChangeNotifier {
     _paused = true;
     _poll?.cancel();
     _poll = null;
+    _dnsRetry?.cancel();
+    _dnsRetry = null;
   }
 
   /// Restarts the poll after the app returns to the foreground.
@@ -653,6 +661,8 @@ class AppState extends ChangeNotifier {
       _dnsScheduled = false;
       _dnsReadySince = null;
       _dnsGeneration++;
+      _dnsRetry?.cancel();
+      _dnsRetry = null;
     } else {
       _dnsReadySince ??= DateTime.now();
       _maybeScheduleDnsCheck();
@@ -729,6 +739,7 @@ class AppState extends ChangeNotifier {
         if (generation != _dnsGeneration || !dnsReady) return;
         if (await verifyDns()) {
           _dnsVerified = true;
+          _scheduleDnsRetry();
           return;
         }
         await Future<void>.delayed(const Duration(seconds: 3));
@@ -736,6 +747,22 @@ class AppState extends ChangeNotifier {
     } finally {
       if (generation == _dnsGeneration) _dnsScheduled = false;
     }
+  }
+
+  /// Checks the red resolvers again in a couple of minutes. The first check
+  /// after a wake can miss the answer while the overlay is still building the
+  /// route to the resolver; without a repeat the red mark stayed until the
+  /// tunnel was restarted by hand.
+  void _scheduleDnsRetry() {
+    _dnsRetry?.cancel();
+    _dnsRetry = null;
+    if (dnsDead.isEmpty || _paused) return;
+    _dnsRetry = Timer(const Duration(minutes: 2), () {
+      _dnsRetry = null;
+      if (_paused || !dnsReady) return;
+      _dnsVerified = false;
+      _maybeScheduleDnsCheck();
+    });
   }
 
   /// Everything the screens show, except the byte counters. The counters have
@@ -3023,6 +3050,8 @@ class AppState extends ChangeNotifier {
     _dnsScheduled = false;
     _dnsReadySince = null;
     _dnsGeneration++;
+    _dnsRetry?.cancel();
+    _dnsRetry = null;
     notifyListeners();
   }
 

@@ -530,6 +530,9 @@ func (n *Node) Recv(buf []byte) (int, error) {
 		}
 		if inner := n.internal(); inner != nil {
 			inner.recvPackets.Add(1)
+			if inner.addressedToUs(buf[:read]) {
+				inner.addrPackets.Add(1)
+			}
 			if inner.owns(buf[:read]) {
 				inner.ownedPackets.Add(1)
 				inner.inject(buf[:read])
