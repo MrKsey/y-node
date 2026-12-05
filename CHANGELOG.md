@@ -4,6 +4,12 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.67] — 2026-12-05
+
+### Fixed
+
+- **Routes cached before a long sleep are dropped on wake.** The exit path still answered while the route to any other Yggdrasil node pointed at a link the sleep had dropped, so the DNS check and the web directory stayed dead until the route expired; the app now resets the route table after a long sleep, so the next request starts a fresh lookup.
+
 ## [1.5.66] — 2026-12-05
 
 ### Fixed

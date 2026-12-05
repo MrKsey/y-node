@@ -540,6 +540,10 @@ names:
 	if result.Error == "" {
 		result.Error = "no response"
 	}
+	// A failed resolver is the one place where the counters of the stack tell
+	// a dead server from a stack that no longer sees its own packets. The line
+	// is cheap: it is written only when the check fails.
+	inner.log.emit("debug", "dns %s: %s (%s)", server, result.Error, inner.statsLine())
 	return result
 }
 
@@ -747,12 +751,16 @@ func (n *Node) FetchURL(rawURL string, timeoutMs int) string {
 
 	response, err := client.Get(parsed.String())
 	if err != nil {
+		// The stack counters separate a page that does not answer from a stack
+		// that cannot open its socket; both look the same in the app.
+		inner.log.emit("debug", "fetch %s: %v (%s)", parsed.String(), err, inner.statsLine())
 		return fail(err.Error())
 	}
 	defer response.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
+		inner.log.emit("debug", "fetch %s: body: %v (%s)", parsed.String(), err, inner.statsLine())
 		return fail(err.Error())
 	}
 	out := fetchResult{Status: response.StatusCode, Body: string(body)}

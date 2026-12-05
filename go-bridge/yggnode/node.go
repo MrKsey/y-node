@@ -450,6 +450,24 @@ func (n *Node) IsRunning() bool {
 	return n.running
 }
 
+// ResetPaths drops the overlay routes cached by the core. A phone that slept
+// for a long time comes back with routes built before the sleep: a route that
+// went through a link the system dropped is not marked broken, it just stops
+// answering, and the DNS check and the web directory keep failing until the
+// route expires while the exit node stays reachable on its own route. The app
+// calls this after a long sleep, so the next request starts a fresh lookup.
+func (n *Node) ResetPaths() {
+	n.mu.Lock()
+	c := n.core
+	running := n.running
+	n.mu.Unlock()
+	if !running || c == nil {
+		return
+	}
+	c.ResetPaths()
+	n.logger.emit("debug", "overlay routes were reset after the sleep")
+}
+
 // SetKeepAlive changes the interval between keepalive frames on an idle peer
 // link, in seconds. Zero disables it. The change reaches the links that are
 // already up, so a running tunnel does not have to be rebuilt.

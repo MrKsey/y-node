@@ -292,3 +292,15 @@ func (pc *PacketConn) SendLookup(key ed25519.PublicKey) {
 		pc.core.router.pathfinder._rumorSendLookup(k)
 	})
 }
+
+// ResetPaths drops every cached route and the lookups still waiting for an
+// answer. A device that slept for a long time comes back with routes that were
+// built before the sleep: the link behind one may be gone, but the route is not
+// marked broken and the traffic keeps using it until its timer expires. The
+// caller uses this after a long sleep, so the next packet starts a fresh
+// lookup instead of running into a route that no longer carries anything.
+func (pc *PacketConn) ResetPaths() {
+	pc.core.router.Act(nil, func() {
+		pc.core.router.pathfinder._resetPaths()
+	})
+}

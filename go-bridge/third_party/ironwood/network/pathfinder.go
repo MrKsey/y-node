@@ -258,6 +258,33 @@ func (pf *pathfinder) handleBroken(p *peer, broken *pathBroken) {
 	})
 }
 
+// _resetPaths drops every cached route. A phone that slept for a long time
+// keeps the routes of the previous session: a route that went through a link
+// the system dropped while the screen was off is not marked broken, it simply
+// stops answering, and the traffic keeps using it until its timer expires.
+// The node cannot tell that apart from a live route, so the app drops the
+// whole table after a sleep and lets the next packet start a fresh lookup.
+func (pf *pathfinder) _resetPaths() {
+	for key, info := range pf.paths {
+		if info.timer != nil {
+			info.timer.Stop()
+		}
+		if info.traffic != nil {
+			freeTraffic(info.traffic)
+		}
+		delete(pf.paths, key)
+	}
+	for xform, rumor := range pf.rumors {
+		if rumor.timer != nil {
+			rumor.timer.Stop()
+		}
+		if rumor.traffic != nil {
+			freeTraffic(rumor.traffic)
+		}
+		delete(pf.rumors, xform)
+	}
+}
+
 func (pf *pathfinder) _resetTimeout(key publicKey) {
 	// Note: We should call this when we receive a packet from this destination
 	// We should *not* reset just because we tried to send a packet
