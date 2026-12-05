@@ -197,7 +197,9 @@ func (r *dnsRouter) resolveYgg(ctx context.Context, query []byte) []byte {
 	stageCtx, cancel := context.WithTimeout(ctx, dnsStageTimeout)
 	defer cancel()
 	response := raceResolvers(stageCtx, cfg.YggDNS, query, r.queryInner, r.log, "ygg")
-	if !dnsUsable(response) && r.links != nil {
+	// "No such name" is a real answer of the overlay resolvers: the zone simply
+	// has no such record. Only a lookup that got no answer at all is an outage.
+	if !dnsUsable(response) && dnsRcode(response) != dnsRcodeNameError && r.links != nil {
 		r.log.emit("warn", "dns: no in-network resolver answered %s, links: %s", dnsQuestionLabel(query), r.links())
 	}
 	return response
@@ -488,8 +490,8 @@ func queryDNSDatagram(
 }
 
 // queryDNSUpstream sends a UDP query and retries over TCP when the answer is
-// truncated. The exit path only speaks TCP, so its dial function ignores the
-// network argument.
+// truncated or the datagram is lost. The exit path only speaks TCP, so its dial
+// function ignores the network argument.
 func queryDNSUpstream(
 	ctx context.Context,
 	dial func(ctx context.Context, network, address string) (net.Conn, error),
@@ -497,14 +499,21 @@ func queryDNSUpstream(
 	query []byte,
 ) ([]byte, error) {
 	address := dnsEndpoint(server)
-	response, err := queryDNSNetwork(ctx, dial, "udp", address, query)
-	if err != nil {
-		return nil, err
+	// The datagram attempt gets its own share of the budget: a lost packet
+	// must leave time for the TCP retry, exactly as the resolver check does.
+	// The overlay loses the first datagram after a wake while the route is
+	// still building, and a lookup that gave up on that miss left every name
+	// unresolved for the whole stage timeout.
+	udpCtx, udpCancel := context.WithTimeout(ctx, dnsUDPTimeout)
+	response, err := queryDNSNetwork(udpCtx, dial, "udp", address, query)
+	udpCancel()
+	if err == nil {
+		if len(response) >= 4 && binary.BigEndian.Uint16(response[2:4])&0x0200 != 0 {
+			return queryDNSNetwork(ctx, dial, "tcp", address, query)
+		}
+		return response, nil
 	}
-	if len(response) >= 4 && binary.BigEndian.Uint16(response[2:4])&0x0200 != 0 {
-		return queryDNSNetwork(ctx, dial, "tcp", address, query)
-	}
-	return response, nil
+	return queryDNSNetwork(ctx, dial, "tcp", address, query)
 }
 
 // dnsEndpoint returns the dial address of a resolver. Servers are normally

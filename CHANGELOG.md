@@ -4,6 +4,13 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.69] — 2026-12-05
+
+### Fixed
+
+- **A name that does not exist is no longer logged as a resolver outage.** The in-network lookup wrote "no in-network resolver answered" for every missing `.ygg` name, because a "no such name" answer counted as a failure; the warning now needs a lookup that got no answer at all.
+- **A lost DNS datagram on the overlay is retried over TCP.** The resolver race gave up on a public resolver after one lost UDP packet while the route was still building, so a missing name waited the whole stage timeout; the lookup now repeats the query over TCP, the same way the resolver check already does.
+
 ## [1.5.68] — 2026-12-05
 
 ### Fixed
