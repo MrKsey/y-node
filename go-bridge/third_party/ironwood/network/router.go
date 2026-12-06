@@ -166,6 +166,12 @@ func (r *router) removePeer(from phony.Actor, p *peer) {
 			delete(r.ancs, p.key)
 			delete(r.cache, p.key)
 			r.blooms._removeInfo(p.key)
+			// Every cached path that used this link is dead with it. The link
+			// goroutine exits before its replacement is dialled, and a path
+			// that keeps pointing at the old port carries packets into a socket
+			// nobody reads until its timer expires. A fresh lookup after the
+			// redial costs one round trip and finds the new link.
+			r.pathfinder._resetPaths()
 			//r._fix()
 		} else {
 			// The bloom the remote node is tracking could be wrong due to a race
@@ -481,6 +487,7 @@ func (r *router) handleResponse(from phony.Actor, p *peer, res *routerSigRes, rt
 }
 
 func (r *router) _update(ann *routerAnnounce) bool {
+	previousParent := r.infos[r.core.crypto.publicKey].parent
 	if info, isIn := r.infos[ann.key]; isIn {
 		switch {
 		// Note: This logic *must* be the same on every node
@@ -549,6 +556,16 @@ func (r *router) _update(ann *routerAnnounce) bool {
 	}
 	r.timers[ann.key] = timer
 	r.infos[ann.key] = info
+	// A new parent moves this node to another branch of the tree: every cached
+	// path that left through the old parent now points at a branch we no longer
+	// belong to. ironwood keeps such a path until its timer expires, which is
+	// hours with the long timeout a phone needs, and every packet sent along it
+	// is lost without an error. Dropping the table here makes the next packet
+	// start a fresh lookup, so a destination that moved with the tree stays
+	// reachable instead of blackholing until the timeout.
+	if ann.key == r.core.crypto.publicKey && previousParent != ann.parent {
+		r.pathfinder._resetPaths()
+	}
 	return true
 }
 

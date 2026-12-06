@@ -208,6 +208,14 @@ class PeerSupervisor(
                     silentSince.remove(peer.uri)
                 }
                 active.removeAll { !it.pinned }
+                // The route table is deliberately kept. The exit path does not
+                // go through the peers dropped here: it runs over the pinned
+                // link that stays, and it is the only path the tunnel needs
+                // while the screen is off. Dropping the table threw that path
+                // away, and the wake-up then spent its first seconds on a new
+                // lookup through bloom filters that had gone stale during the
+                // sleep. A route that really went through a removed peer is
+                // dropped by the core itself when the peer stops answering.
                 prefs.noteScreenOffDrop()
                 onLog(
                     "INFO",

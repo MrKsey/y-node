@@ -309,10 +309,23 @@ func (n *Node) Start(cfgJSON string) error {
 	// A phone in Doze does not run the keepalive probe on schedule, and the
 	// system wakes it up only every few minutes. The upstream one-minute path
 	// timeout deleted the exit route between two wakes, so every wake began
-	// with "no exit path" and a rebuilt link. Fifteen minutes cover the gaps
-	// between the wakeups; a path that is really dead is caught by the exit
-	// probe, which rebuilds the link and drops the stale routes with it.
-	iwn.SetPathTimeout(15 * time.Minute)
+	// with "no exit path" and a rebuilt link.
+	//
+	// A long timeout is only free while something else refreshes the path that
+	// matters. ironwood never invalidates a cached path when a remote node
+	// moves in the tree: the path keeps pointing at a branch this node no
+	// longer belongs to, and every packet on it is lost without an error until
+	// the timer expires. With two hours of that a resolver of the "in use"
+	// list stays red long after the network healed, and only a reconnect
+	// brings it back. The keepalive of the exit refreshes that path on every
+	// round, so with a keepalive on the timeout can be short and every other
+	// path heals itself within minutes. Without one the long timeout stays:
+	// nothing else would hold the exit path across a sleep.
+	if sc.KeepAlive > 0 {
+		iwn.SetPathTimeout(3 * time.Minute)
+	} else {
+		iwn.SetPathTimeout(2 * time.Hour)
+	}
 
 	c, err := core.New(nc.Certificate, n.logger, opts...)
 	if err != nil {
@@ -969,10 +982,70 @@ func (n *Node) WarmExit() {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_, _ = manager.udpAssociation(ctx)
+		// The route to the exit is built by the first request that crosses
+		// it: on a fresh tunnel the lookup can take seconds. Opening the
+		// relay before that spends the dial budget on the lookup and leaves
+		// the first datagram without a relay. The greeting builds the path;
+		// a dial that still lost the race is repeated instead of leaving the
+		// relay closed until an app happens to send something.
+		for attempt := 0; attempt < 3; attempt++ {
+			probeCtx, cancelProbe := context.WithTimeout(context.Background(), 8*time.Second)
+			err := manager.probeActiveSOCKS(probeCtx)
+			cancelProbe()
+			if err != nil {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			association, err := manager.udpAssociation(ctx)
+			cancel()
+			if err == nil && association != nil {
+				return
+			}
+			time.Sleep(time.Second)
+		}
 	}()
+}
+
+// TouchExitUDP keeps the UDP association of the active exit warm with one
+// small DNS query through it. The exit closes an association that stays silent
+// for two minutes, and an association opened by an app then idles out between
+// its datagrams: the next one pays for a fresh TCP control connection and a new
+// SOCKS5 associate over the overlay. One query per keepalive interval keeps the
+// relay the apps already started, and it also proves the datagram path instead
+// of only the TCP greeting.
+//
+// The call never opens an association of its own: a phone that sends no datagram
+// has nothing to keep, and a relay the exit does not carry must not be created
+// just to be idle. A failed query is not reported: the greeting in the keepalive
+// loop is the honest check of the exit, this one only keeps a live relay alive.
+func (n *Node) TouchExitUDP(timeoutMs int) {
+	n.mu.Lock()
+	manager := n.exit
+	running := n.running
+	n.mu.Unlock()
+	if !running || manager == nil || !manager.udpEnabled() || !manager.udpOpen() {
+		return
+	}
+	if timeoutMs < 1000 {
+		timeoutMs = 8000
+	}
+	if timeoutMs > 15000 {
+		timeoutMs = 15000
+	}
+	servers := manager.config().DNS
+	if len(servers) == 0 {
+		servers = []string{"1.1.1.1"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	for _, server := range servers {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, _, err := manager.probeDNS(ctx, server); err == nil {
+			return
+		}
+	}
 }
 
 // ProbeExitSocks runs one SOCKS greeting against the active exit. An empty

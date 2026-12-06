@@ -545,9 +545,11 @@ class L10n {
     'keepAlive': 'Exit path keepalive',
     'keepAliveHint':
         'A SOCKS greeting to the exit every N seconds keeps its route in the '
-        'core from expiring after a minute without traffic, so a wake finds '
-        'the exit reachable at once. 0 turns it off, and "Save battery" also '
-        'turns it off. Needs an exit node.',
+        'core from expiring after a minute without traffic. While the screen '
+        'is off the service holds the CPU so the greeting really runs: the '
+        'exit connection stays up all night and the screen coming on finds it '
+        'already answering. 0 turns it off, and "Save battery" also turns it '
+        'off. Needs an exit node.',
     'keepAliveOff': 'Off',
     'exitOptionsNeedExit':
         'Needs an exit node: choose one on the Exit node screen.',
@@ -611,7 +613,8 @@ class L10n {
     'screenOffExitOnlyHint':
         'While the screen is off, the public peers are dropped and only the '
         'exit node link stays up. They come back when the screen turns on. '
-        'Needs an exit node.',
+        'With "Exit path keepalive" on, the peers are kept: the greeting to '
+        'the exit needs the route they carry. Needs an exit node.',
     'screenOffDisconnect': 'Disconnect with the screen off',
     'screenOffDisconnectHint':
         'Close the tunnel when the screen goes off and rebuild it when the '

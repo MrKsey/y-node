@@ -92,6 +92,12 @@ const (
 	// keeps probing the exit in the background. Any answer from the exit
 	// clears the window, and it expires on its own after this pause.
 	exitQuietWindow = 20 * time.Second
+
+	// exitSlowAnswer is the round trip above which the first answer is
+	// treated as a route lookup rather than a real measurement. On a fresh
+	// tunnel the first status request builds the path and can take seconds,
+	// and the card showed that time as the latency to the exit.
+	exitSlowAnswer = 2 * time.Second
 )
 
 type profileHealth struct {
@@ -654,6 +660,16 @@ func (m *exitManager) udpEnabled() bool {
 	return cfg.Enabled && len(cfg.Profiles) > 0 && cfg.udpEnabled()
 }
 
+// udpOpen reports whether a usable UDP association is open right now. The
+// keepalive uses it to decide whether there is anything to keep warm: it never
+// opens an association of its own, because a phone that sends no datagram has
+// nothing to hold.
+func (m *exitManager) udpOpen() bool {
+	m.udpMu.Lock()
+	defer m.udpMu.Unlock()
+	return m.udp != nil && m.udp.isAlive() && !m.udp.expired()
+}
+
 // dialUDP opens one forwarded datagram flow. A private destination or a
 // disabled exit keeps the old direct behaviour; with an exit enabled the
 // datagram goes through it or is dropped, never around it.
@@ -754,7 +770,11 @@ func (m *exitManager) udpAssociation(ctx context.Context) (*socksUDPAssociation,
 			if err == nil {
 				err = errUDPNoAssociation
 			}
-			if !closed {
+			// A relay that failed while the path was still warming up paid for
+			// the route lookup, not for a dead exit. Keeping that error would
+			// show "UDP relay failed" on the card until the next datagram,
+			// although the relay simply had nothing to reach yet.
+			if !closed && time.Since(time.Unix(0, m.warmAt.Load())) >= dnsWarmupQuiet {
 				m.udpErr = err.Error()
 			}
 		}
@@ -1857,9 +1877,26 @@ func (m *exitManager) checkProfile(ctx context.Context, profile ExitProfile) err
 			m.markFailure(profile.ID, err)
 			return err
 		}
-		m.markSuccess(profile.ID, time.Since(started))
+		latency := m.measureStatus(ctx, profile, token, time.Since(started))
+		m.markSuccess(profile.ID, latency)
 		return nil
 	}
+}
+
+// measureStatus returns the round trip of one status request. A first answer
+// that took longer than exitSlowAnswer paid for the route lookup of a fresh
+// tunnel, not for the exit: the request repeats on the built path so the card
+// shows the real distance instead of the lookup time.
+func (m *exitManager) measureStatus(ctx context.Context, profile ExitProfile, token string, elapsed time.Duration) time.Duration {
+	if elapsed <= exitSlowAnswer || ctx.Err() != nil {
+		return elapsed
+	}
+	started := time.Now()
+	code, _, err := m.apiCall(ctx, profile, http.MethodGet, "/v1/status", nil, token)
+	if err != nil || code != http.StatusOK {
+		return elapsed
+	}
+	return time.Since(started)
 }
 
 // checkAll refreshes every profile and returns the new status JSON. The checks
@@ -2014,7 +2051,10 @@ func (m *exitManager) register(ctx context.Context, profileID, invite, address, 
 	m.rememberToken(profile.ID, payload.Token)
 	m.markAuth(profile.ID, true, false)
 	m.markCapabilities(profile.ID, payload.Capabilities)
-	m.markSuccess(profile.ID, time.Since(started))
+	// Registration is the first request of a fresh tunnel, so its round trip
+	// is mostly the route lookup: measuring it here put seven seconds on the
+	// card as the distance to the exit.
+	m.markSuccess(profile.ID, m.measureStatus(ctx, profile, payload.Token, time.Since(started)))
 	m.log.emit("info", "registered with exit %s (%s)", profile.Name, payload.ExitName)
 	result := registerResult{
 		OK:          true,

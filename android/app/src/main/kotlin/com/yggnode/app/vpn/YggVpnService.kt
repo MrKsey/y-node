@@ -126,6 +126,11 @@ class YggVpnService : VpnService() {
          *  into an outage and restarted the link the apps were using. */
         private const val EXIT_SOCKS_PROBE_MS = 4_000L
 
+        /** Budget of the datagram that keeps the UDP relay of the exit open.
+         *  It only runs while an association is already open, so it measures a
+         *  warm relay: a few hundred milliseconds on a live path. */
+        private const val EXIT_UDP_KEEPALIVE_MS = 4_000L
+
         /** The first wait after an exit link was recreated, and the cap it
          *  doubles up to while the exit stays unreachable. A node that is
          *  really offline must not be redialled every minute. */
@@ -139,6 +144,25 @@ class YggVpnService : VpnService() {
         /** How long a tunnel must be up before a lost exit path is treated as
          *  an outage. The first moments after a connect are a warm-up. */
         private const val EXIT_PATH_SETTLE_MS = 30_000L
+
+        /** How long the path table after a route reset says nothing about the
+         *  exit. A reset leaves the table empty by construction: the first
+         *  request rebuilds the route, and the wake probe itself is that
+         *  request. The log of a wake shows the exit answering 27 s after the
+         *  reset, while an empty table at 21 s was read as a lost path and
+         *  cost the exit session. */
+        private const val ROUTES_SETTLE_MS = 45_000L
+
+        /** The shortest gap between two route table drops caused by a failed
+         *  DNS check. A resolver that is really down would otherwise drop the
+         *  table on every check of the settings screen. */
+        private const val DNS_RESET_GAP_MS = 60_000L
+
+        /** How long without app traffic still counts as "nothing needs the
+         *  exit". With the screen off the radio parks between slots, and a
+         *  greeting that times out while no packet is waiting says nothing
+         *  about the exit. */
+        private const val EXIT_IDLE_QUIET_MS = 60_000L
 
         /** How soon the health is confirmed after the exit link was recreated
          *  because the core had no path to the exit. The link handshake takes
@@ -333,7 +357,8 @@ class YggVpnService : VpnService() {
         fun checkDns(serversJson: String, timeoutMs: Int): String {
             val service = instance ?: return "[]"
             return try {
-                service.node.checkDNS(serversJson, timeoutMs.toLong())
+                val first = service.node.checkDNS(serversJson, timeoutMs.toLong())
+                service.retryDeadResolvers(first, timeoutMs)
             } catch (t: Throwable) {
                 ConnectionLog.append("WARN", "DNS check failed: ${t.message}")
                 "[]"
@@ -727,6 +752,28 @@ class YggVpnService : VpnService() {
     @Volatile
     private var lastEstablishedAt = 0L
 
+    /** When the route table of the core was last dropped, elapsed-realtime
+     *  millis. The table is empty for the next seconds by construction, and a
+     *  path query in that window says nothing about the exit. */
+    @Volatile
+    private var routesResetAt = 0L
+
+    /** When the keepalive greeting last came back, elapsed-realtime millis.
+     *  A screen-on probe that races the radio is not allowed to restart the
+     *  links while the greeting proved the route a moment ago. */
+    @Volatile
+    private var lastKeepAliveOkAt = 0L
+
+    /** When a failed DNS check last dropped the route table, elapsed-realtime
+     *  millis. A resolver that is really down must not pay that price on every
+     *  check of the settings screen. */
+    @Volatile
+    private var lastDnsResetAt = 0L
+
+    /** True once the sleeping radio was reported for the current screen-off
+     *  stretch, so one line per stretch is written instead of one per slot. */
+    private var screenOffProbeQuiet = false
+
     /** The last peer snapshot the supervisor published. A link that dies is
      *  described from it: the core removes the dead link before anyone can ask
      *  again, so the uptime and the counters of a moment ago are the only
@@ -1085,6 +1132,7 @@ class YggVpnService : VpnService() {
     private fun applyPathKeepAlive(seconds: Int) {
         if (seconds <= 0) {
             stopPathKeepAlive()
+            if (!screenInteractive) releaseWakeLock()
             return
         }
         startPathKeepAlive()
@@ -1731,10 +1779,16 @@ class YggVpnService : VpnService() {
                     pauseForScreenOff()
                     return
                 }
-                if (current.screenOffExitOnly) {
+                if (current.screenOffExitOnly && !keepAliveActive(current)) {
                     // The peer calls go into the Go node, so they belong on the
                     // worker like every other peer edit. The executor keeps
                     // the order of a quick screen off/on pair.
+                    //
+                    // The keepalive wins over this switch: the route to the
+                    // exit runs through the public peers, and dropping them
+                    // leaves the greeting without a path. The core then keeps
+                    // reporting the old hop count while nothing crosses it, and
+                    // the screen-on probe spends its budget on a dead route.
                     supervisor?.let { sup -> worker.execute { sup.setExitOnly(true) } }
                 }
             }
@@ -1778,7 +1832,17 @@ class YggVpnService : VpnService() {
             } else {
                 cancelWakeAlarm()
             }
-            releaseWakeLock()
+            if (keepAliveActive()) {
+                // A parked CPU freezes the greeting thread, the route expires
+                // after a minute without traffic, and the wake then pays a link
+                // restart. Holding the CPU while the screen is off is exactly
+                // the battery cost the keepalive switch buys: the exit stays
+                // reachable the whole night, and the screen coming on finds the
+                // same link instead of rebuilding it.
+                acquireWakeLock()
+            } else {
+                releaseWakeLock()
+            }
         }
         // The supervisor checks much less often while the screen is off, and
         // less often again while the window is hidden: a peer that dies is
@@ -1818,6 +1882,37 @@ class YggVpnService : VpnService() {
         if (offAt <= 0L || !isActive || stopping) return
         val slept = SystemClock.elapsedRealtime() - offAt
         if (slept < SLEEP_RESTART_MS) return
+        // The keepalive held the CPU and the route for the whole stretch: a
+        // probe that times out right after the wake is the radio, not the
+        // exit. Restarting the links here would drop the exit session the
+        // greeting just kept alive, which is exactly the break the switch
+        // promises not to happen.
+        val sleptSettings = prefs.settings()
+        if (keepAliveActive(sleptSettings)) {
+            val sinceOk = SystemClock.elapsedRealtime() - lastKeepAliveOkAt
+            if (lastKeepAliveOkAt > 0L &&
+                sinceOk < sleptSettings.keepAliveSec * 3_000L
+            ) {
+                ConnectionLog.append(
+                    "INFO",
+                    "the exit path was kept alive until the wake, keeping the peer links",
+                )
+                // The links stayed, but the routes did not survive the sleep:
+                // the tree moved while the phone was away, and a cached path
+                // that leaves through a branch we no longer belong to carries
+                // every packet into a blackhole until its timer expires. The
+                // exit keeps answering on its own link, so the wake used to look
+                // healthy while the public resolvers of the "in use" list and
+                // the web directory stayed unreachable. Dropping the table here
+                // costs one lookup per destination and keeps the first DNS
+                // query after the wake inside its budget.
+                node.resetPaths()
+                markRoutesReset()
+                node.warmExit()
+                supervisor?.let { sup -> worker.execute { sup.setExitOnly(false) } }
+                return
+            }
+        }
         val reason = "screen was off for ${slept / 1000}s"
         // The elapsed value next to the wall clock in the log separates a
         // suspended timer from a clock that moved.
@@ -1829,21 +1924,15 @@ class YggVpnService : VpnService() {
             val sup = supervisor
             if (sup != null) {
                 val current = prefs.settings()
-                // The routes of the core were built before the sleep. A route
-                // that went through a link the sleep dropped is not marked
-                // broken, it just stops answering, and the DNS check and the
-                // web directory stay dead until it expires. The table is
-                // dropped before the probe, so the probe itself and every
-                // request after it start from a fresh lookup instead of running
-                // into a stale route.
-                node.resetPaths()
                 if (current.exitActive()) {
                     // The SOCKS greeting of the exit is the fastest honest check
-                    // of the path the traffic uses. A wake brings the CPU up
-                    // before the modem, so a greeting that times out while the
-                    // core still has the exit path says nothing about the exit:
-                    // the radio gets a moment and the probe is repeated before
-                    // any link is blamed.
+                    // of the path the traffic uses. The route table is left
+                    // alone for it: the exit path runs over the pinned link
+                    // that stayed up during the sleep, so the first probe after
+                    // the wake must use it instead of paying for a new lookup
+                    // through bloom filters that went stale while the radio was
+                    // off. A path that really died is caught below, and only
+                    // then is the table dropped together with the link.
                     var probeError = probeExitPath()
                     if (probeError.isNotEmpty() && isProbeTimeout(probeError) &&
                         !exitPathGone(current)
@@ -1855,6 +1944,16 @@ class YggVpnService : VpnService() {
                         }
                     }
                     if (probeError.isEmpty()) {
+                        // The exit answered on its own path, but every other
+                        // destination may still sit on a route built before the
+                        // sleep: the tree moved while the phone was away, and
+                        // the public resolvers and the web directory would keep
+                        // timing out on a path that no longer exists. The table
+                        // is dropped after the probe, so the link the greeting
+                        // just proved is not the one being paid for, and the
+                        // warm-up below rebuilds the exit path at once.
+                        node.resetPaths()
+                        markRoutesReset()
                         // The exit path answered, so the links stayed: warming
                         // the association now keeps the first DNS query after
                         // the wake inside its budget.
@@ -1866,12 +1965,32 @@ class YggVpnService : VpnService() {
                         sup.setExitOnly(false)
                         return@execute
                     }
+                    // The greeting has nothing to prove yet: the route table was
+                    // dropped a moment ago and the first request is rebuilding
+                    // the route while the radio is still waking. The health loop
+                    // reads the fresh table and recreates the link only if the
+                    // exit stays silent after that.
+                    if (isProbeTimeout(probeError) && !exitPathGone(current)) {
+                        ConnectionLog.append(
+                            "DEBUG",
+                            "the exit probe timed out after the wake while its path is settling, keeping the link",
+                        )
+                        sup.setExitOnly(false)
+                        return@execute
+                    }
                     // The peers dropped by the "exit node only" mode are
                     // restored first: a restore dials them afresh, and
                     // restarting a fresh link would only cancel it again.
                     sup.setExitOnly(false)
                     val peers = sup.currentPeers()
                     val pinned = peers.filter { it.pinned }
+                    // The exit path stayed silent even though its link was up,
+                    // so the socket is gone for real. The table is dropped here
+                    // and not earlier: the probe above had to try the old path
+                    // first, and the routes are rebuilt only once the link that
+                    // carried them is replaced.
+                    node.resetPaths()
+                    markRoutesReset()
                     ConnectionLog.append(
                         "WARN",
                         "the exit does not answer after $reason, recreating its link",
@@ -1916,6 +2035,13 @@ class YggVpnService : VpnService() {
                         "INFO",
                         "the overlay answers after $reason, keeping the peer links",
                     )
+                    // One destination answering says nothing about the routes
+                    // of the others: the directory and the resolvers sit in
+                    // different branches of the tree. The table is dropped so
+                    // each of them starts with a fresh lookup instead of a path
+                    // from before the sleep.
+                    node.resetPaths()
+                    markRoutesReset()
                     sup.setExitOnly(false)
                     return@execute
                 }
@@ -2109,6 +2235,10 @@ class YggVpnService : VpnService() {
      * missed greeting into an outage.
      */
     private fun exitPathGone(current: Settings): Boolean {
+        // A table that was just dropped is empty by construction: the first
+        // request rebuilds the route, and a probe that fails before it says
+        // nothing about the exit.
+        if (routesSettling()) return false
         val profile = current.exitProfiles.firstOrNull { it.id == current.exitActiveId }
             ?: current.exitProfiles.firstOrNull() ?: return false
         val line = try {
@@ -2117,6 +2247,90 @@ class YggVpnService : VpnService() {
             return false
         }
         return line.contains("paths 0") || line.contains("no exit path")
+    }
+
+    /** Remembers that the route table of the core was dropped: the empty table
+     *  that follows is not a lost path, it is the state before the first
+     *  request rebuilds the route. */
+    private fun markRoutesReset() {
+        routesResetAt = SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * Repeats the resolvers of a check that did not answer, on a fresh route
+     * table.
+     *
+     * ironwood never invalidates a cached path when a remote node moves in the
+     * tree: the path keeps pointing at a branch this node no longer belongs to,
+     * and every query on it is lost without an error until the timer expires.
+     * The exit path survives that because the keepalive touches it every
+     * round; a resolver of the "in use" list is asked rarely enough to sit on a
+     * dead path for its whole timeout, which is what kept the list red long
+     * after the overlay healed. One lookup on a fresh table answers at once, so
+     * the check retries the failed servers instead of reporting them dead.
+     *
+     * The table is dropped only when another server of the same check answered:
+     * a check that is entirely red says nothing about one route, and dropping
+     * the table then would only cost the exit path. The drop is announced with
+     * [markRoutesReset], otherwise the empty table reads to the health loop as a
+     * lost exit path and restarts the links.
+     */
+    private fun retryDeadResolvers(raw: String, timeoutMs: Int): String {
+        val results = try {
+            JSONArray(raw)
+        } catch (_: Exception) {
+            return raw
+        }
+        val failed = mutableListOf<String>()
+        var answered = false
+        for (index in 0 until results.length()) {
+            val item = results.optJSONObject(index) ?: continue
+            if (item.optBoolean("ok", false)) {
+                answered = true
+                continue
+            }
+            val server = item.optString("server")
+            if (server.isNotEmpty()) failed.add(server)
+        }
+        if (!answered || failed.isEmpty()) return raw
+        val now = SystemClock.elapsedRealtime()
+        if (lastDnsResetAt > 0L && now - lastDnsResetAt < DNS_RESET_GAP_MS) return raw
+        lastDnsResetAt = now
+        node.resetPaths()
+        markRoutesReset()
+        worker.execute { node.warmExit() }
+        ConnectionLog.append(
+            "DEBUG",
+            "dns: ${failed.size} resolver(s) did not answer, retrying on a fresh route table",
+        )
+        val retried = try {
+            JSONArray(node.checkDNS(JSONArray(failed).toString(), timeoutMs.toLong()))
+        } catch (t: Throwable) {
+            ConnectionLog.append("WARN", "DNS retry failed: ${t.message}")
+            return raw
+        }
+        val byServer = HashMap<String, JSONObject>()
+        for (index in 0 until retried.length()) {
+            val item = retried.optJSONObject(index) ?: continue
+            byServer[item.optString("server")] = item
+        }
+        if (byServer.isEmpty()) return raw
+        val merged = JSONArray()
+        for (index in 0 until results.length()) {
+            val item = results.optJSONObject(index) ?: continue
+            merged.put(byServer[item.optString("server")] ?: item)
+        }
+        return merged.toString()
+    }
+
+    /** True while the route table after a reset still says nothing about the
+     *  exit. A zero stamp means no reset happened in this session. */    private fun routesSettling(now: Long = SystemClock.elapsedRealtime()): Boolean =
+        routesResetAt > 0L && now - routesResetAt < ROUTES_SETTLE_MS
+
+    /** How much of the settle window is left, zero when it is over. */
+    private fun routesSettleLeft(now: Long = SystemClock.elapsedRealtime()): Long {
+        if (routesResetAt <= 0L) return 0L
+        return (ROUTES_SETTLE_MS - (now - routesResetAt)).coerceAtLeast(0L)
     }
 
     /** A greeting that ran out of its own budget says nothing about the exit. */
@@ -2344,13 +2558,19 @@ class YggVpnService : VpnService() {
     }
 
     private fun noteDataActivity(bytes: Int) {
-        if (screenInteractive) return
         val now = SystemClock.elapsedRealtime()
         bytesSinceRenew += bytes
         if (now - lastActivityAt < DATA_ACTIVITY_REFRESH_MS) return
         if (bytesSinceRenew < DATA_ACTIVITY_MIN_BYTES) return
         bytesSinceRenew = 0
+        // The moment of the last real traffic is read by the exit checks as
+        // "something needs the exit". A screen that is on does not change that,
+        // and the health loop used to see a phone in active use as idle because
+        // the value only moved while the screen was off.
         lastActivityAt = now
+        // Only the sleeping radio needs the CPU kept up: with the screen on the
+        // wake lock would be pure battery.
+        if (screenInteractive) return
         acquireWakeLock()
         mainHandler.removeCallbacks(releaseWakeLockRunnable)
         mainHandler.postDelayed(releaseWakeLockRunnable, DATA_ACTIVITY_WAKE_LOCK_MS)
@@ -2421,7 +2641,10 @@ class YggVpnService : VpnService() {
     }
 
     private fun releaseWakeLockIfIdle() {
-        if (!screenInteractive) releaseWakeLock()
+        // The keepalive owns the CPU while the screen is off: releasing the
+        // lock here would park it and the greeting would stop until the next
+        // alarm slot, which is the outage this lock exists to prevent.
+        if (!screenInteractive && !keepAliveActive()) releaseWakeLock()
     }
 
     private fun scheduleWakeAlarm() {
@@ -2631,6 +2854,26 @@ class YggVpnService : VpnService() {
                     first = false
                     if (!isActive || stopping) break
                 }
+                // A route table that was just dropped says nothing about the
+                // exit: the first request after the reset is still rebuilding
+                // the route while the radio wakes, and every probe in that
+                // window measures the modem. The check waits the window out
+                // instead of feeding the recovery ladder a verdict it cannot
+                // trust.
+                val settleLeft = routesSettleLeft()
+                if (settleLeft > 0L) {
+                    synchronized(exitSleeper) {
+                        if (isActive && !stopping && exitWatchThread === self) {
+                            try {
+                                exitSleeper.wait(settleLeft)
+                            } catch (_: InterruptedException) {
+                                return@Thread
+                            }
+                        }
+                    }
+                    exitCheckRequested = false
+                    continue
+                }
                 if (!registered) {
                     // The first tick can run before the exit peer finished its
                     // handshake. Keep trying on the health ticks until the exit
@@ -2654,7 +2897,23 @@ class YggVpnService : VpnService() {
                 // alarm dismissed the miss as a cold radio and the exit stayed
                 // dead for the whole screen-off stretch.
                 val probeTimeout = probeError.isNotEmpty() && isProbeTimeout(probeError)
-                val probeCold = probeTimeout && !exitPathGone(current) && !exitColdOnce
+                // With the screen off the radio parks between slots. A greeting
+                // that times out while the core still holds the exit path and no
+                // packet is waiting for it is the sleeping modem, not a dead
+                // exit: the status request would only spend its budget on the
+                // same silent radio, and the link restart it triggers costs the
+                // exit session the next slot needs. Nothing is checked until an
+                // app sends something again.
+                val idle = SystemClock.elapsedRealtime() - lastActivityAt > EXIT_IDLE_QUIET_MS
+                // The keepalive holds the CPU while the screen is off, so a
+                // timed-out probe is a dead route, not a parked radio: the
+                // recovery ladder has to see it instead of clearing the
+                // counters and waiting for the next alarm slot.
+                val sleepingRadio = probeTimeout && !screenInteractive && idle &&
+                    !exitPathGone(current) && !keepAliveActive(current)
+                if (probeError.isEmpty()) screenOffProbeQuiet = false
+                val probeCold = probeTimeout && !sleepingRadio && !exitPathGone(current) &&
+                    !exitColdOnce
                 if (probeCold) {
                     exitColdOnce = true
                     ConnectionLog.append(
@@ -2665,14 +2924,16 @@ class YggVpnService : VpnService() {
                 } else if (probeTimeout || probeError.isEmpty()) {
                     exitColdOnce = false
                 }
-                val probeFailed = probeError.isNotEmpty() && !probeCold
-                val status = if (probeFailed) {
-                    if (exitPathGone(current)) {
+                val probeFailed = probeError.isNotEmpty() && !probeCold && !sleepingRadio
+                val status = when {
+                    sleepingRadio -> ""
+                    probeFailed && exitPathGone(current) -> {
                         // The core itself has no route to the exit: the probe
                         // and the path table agree, and the link has to be
                         // recreated now.
                         exitProbeFailureStatus(current, probeError)
-                    } else {
+                    }
+                    probeFailed -> {
                         // The probe opens a new connection, and a fresh dial
                         // after a wake can outlive its two-second budget while
                         // the exit session that carries the traffic is still
@@ -2682,12 +2943,27 @@ class YggVpnService : VpnService() {
                         // the exit link and dropped every stream of the apps.
                         pollExitProfiles()
                     }
-                } else if (probeCold) {
-                    ""
-                } else {
-                    pollExitProfiles()
+                    probeCold -> ""
+                    else -> pollExitProfiles()
                 }
-                noteExitHealth(status, probeFailed)
+                if (sleepingRadio) {
+                    // The verdict of this slot is the sleeping radio. The
+                    // counters are cleared so the next slot starts clean and no
+                    // short retry keeps the CPU up for the same silence.
+                    exitColdOnce = false
+                    exitUnreachableCount = 0
+                    exitHealStage = 0
+                    exitSilentPolls = 0
+                    if (!screenOffProbeQuiet) {
+                        screenOffProbeQuiet = true
+                        ConnectionLog.append(
+                            "DEBUG",
+                            "the exit probe timed out with the screen off and its path present, keeping the link",
+                        )
+                    }
+                } else {
+                    noteExitHealth(status, probeFailed)
+                }
                 pushStats()
                 // A silent exit is retried on a short gap while the ladder is
                 // still working: it needs two failed polls before the link is
@@ -2695,7 +2971,8 @@ class YggVpnService : VpnService() {
                 // direct connection for minutes. The counter stops the short
                 // gap after a couple of minutes, so an exit that is really down
                 // costs no more battery than before.
-                val silent = probeFailed || activeExitState(status) == "unreachable"
+                val silent = !sleepingRadio &&
+                    (probeFailed || activeExitState(status) == "unreachable")
                 if (!silent) exitSilentPolls = 0
                 val shortRetry = silent && !screenInteractive &&
                     exitSilentPolls <= EXIT_SILENT_POLL_LIMIT
@@ -2752,6 +3029,17 @@ class YggVpnService : VpnService() {
     }
 
     /**
+     * True when the user asked the route to the exit to be kept alive.
+     *
+     * The switch is the promise of a permanent exit connection with the screen
+     * off, so everything that would break it steps aside while it is on: the
+     * "exit node only" peer drop, the idle wake-lock release and the sleep
+     * restart of the links.
+     */
+    private fun keepAliveActive(current: Settings = prefs.settings()): Boolean =
+        current.keepAliveSec > 0 && !current.energySaving && current.exitActive()
+
+    /**
      * Keeps the route to the exit alive with one SOCKS greeting every
      * `keepAliveSec` seconds.
      *
@@ -2759,22 +3047,30 @@ class YggVpnService : VpnService() {
      * a route sends nothing: only traffic rebuilds the path. An idle phone
      * therefore wakes with an empty path table and pays a link restart for a
      * healthy exit. The greeting is the cheapest traffic that crosses the same
-     * path as the public one. The loop sleeps while the CPU is parked, so it
-     * costs nothing in Doze; the wake alarm resumes it. Zero turns the loop
-     * off, and "Save battery" does the same: the greeting is a battery cost,
-     * not a need of the data path.
+     * path as the public one. While the screen is off the service holds a
+     * partial wake lock, so the loop really runs on its interval instead of
+     * sleeping with the CPU.
+     *
+     * A greeting that fails twice in a row is a dead path, not a parked radio:
+     * the exit link is recreated right away instead of waiting for the health
+     * loop, which forgives a silent exit for the whole screen-off stretch.
+     * Zero turns the loop off, and "Save battery" does the same.
      */
     private fun startPathKeepAlive() {
         stopPathKeepAlive()
         if (!isActive || stopping) return
-        val current = prefs.settings()
-        if (current.keepAliveSec <= 0 || current.energySaving || !current.exitActive()) return
+        if (!keepAliveActive()) return
+        // A tunnel started with the screen already off gets no screen event:
+        // the lock is taken here so the first greeting does not wait for the
+        // next alarm slot.
+        if (!screenInteractive) acquireWakeLock()
         var self: Thread? = null
         self = Thread({
             var failing = false
+            var silent = 0
             while (isActive && !stopping && pathKeepAliveThread === self) {
                 val now = prefs.settings()
-                if (now.keepAliveSec <= 0 || now.energySaving || !now.exitActive()) break
+                if (!keepAliveActive(now)) break
                 try {
                     Thread.sleep(now.keepAliveSec * 1000L)
                 } catch (_: InterruptedException) {
@@ -2782,17 +3078,18 @@ class YggVpnService : VpnService() {
                 }
                 if (!isActive || stopping) break
                 val error = probeExitPath()
-                // A greeting that outlives its two-second budget while the
-                // screen is off and the core still holds the exit path is a
-                // radio that is still waking after Doze, not a broken route:
-                // the exit watch uses the same rule. It is not a verdict, so
-                // neither a failure nor a recovery is written to the log.
-                if (error.isNotEmpty() && !screenInteractive &&
-                    isProbeTimeout(error) && !exitPathGone(now)
-                ) {
-                    continue
-                }
                 if (error.isEmpty()) {
+                    silent = 0
+                    lastKeepAliveOkAt = SystemClock.elapsedRealtime()
+                    // The greeting proves the exit port, not the datagram relay
+                    // the apps use: that association is closed by the exit after
+                    // two silent minutes, and every app burst then pays for a
+                    // fresh control connection and a new associate over the
+                    // overlay. One query through the relay that is already open
+                    // keeps it alive, so the log stops showing a reconnect per
+                    // minute and the first DNS query after the wake finds a
+                    // relay that is ready.
+                    node.touchExitUDP(EXIT_UDP_KEEPALIVE_MS)
                     if (failing) {
                         failing = false
                         ConnectionLog.append(
@@ -2800,13 +3097,37 @@ class YggVpnService : VpnService() {
                             "the exit path keepalive works again",
                         )
                     }
-                } else if (!failing) {
+                    continue
+                }
+                // One timeout with the screen off can be the radio between
+                // slots. The second one in a row is a path that died while the
+                // CPU was held: the greeting was really sent, so the exit link
+                // is recreated now.
+                if (!screenInteractive && isProbeTimeout(error) && !exitPathGone(now)) {
+                    silent++
+                    if (silent < 2) continue
+                } else {
+                    silent = 0
+                }
+                silent = 0
+                if (!failing) {
                     failing = true
                     ConnectionLog.append(
                         "DEBUG",
                         "the exit path keepalive failed: $error",
                     )
                 }
+                worker.execute {
+                    val sup = supervisor ?: return@execute
+                    val pinned = sup.currentPeers().filter { it.pinned }
+                    if (pinned.isEmpty()) return@execute
+                    // The old table points into the dead route: a fresh link
+                    // is only useful once the lookup starts from scratch.
+                    node.resetPaths()
+                    markRoutesReset()
+                    sup.restartLinks(pinned, "the exit path keepalive failed")
+                }
+                requestExitCheckLater()
             }
         }, "ygg-path")
         pathKeepAliveThread = self
@@ -2950,6 +3271,22 @@ class YggVpnService : VpnService() {
                     return
                 }
                 exitAbortedOnce = false
+                // A route table that was just dropped is empty by construction:
+                // the first request after a reset rebuilds the route, and a
+                // poll that ran before it proves nothing about the exit. The
+                // wake handler owns the verdict then, and its probe is exactly
+                // that first request.
+                val now = SystemClock.elapsedRealtime()
+                val settleLeft = routesSettleLeft(now)
+                if (settleLeft > 0L) {
+                    resetExitVerdict()
+                    ConnectionLog.append(
+                        "DEBUG",
+                        "the exit poll ran while the routes were settling, rechecking",
+                    )
+                    requestExitCheckLater(settleLeft + 1_000L)
+                    return
+                }
                 // A poll that ran while the exit link was still handshaking
                 // proves nothing: the status request needs that link, and the
                 // link came up a moment ago. The verdict is dropped and the
@@ -2980,12 +3317,14 @@ class YggVpnService : VpnService() {
                 // phone that slept longer wakes with an empty path table. A
                 // path request alone sends nothing and finds nothing: only
                 // traffic rebuilds the route, and an idle client makes none.
-                // The empty table is therefore treated as a lost route right
-                // away; the link restart below costs one handshake and gives
-                // the core a fresh route in seconds.
-                val now = SystemClock.elapsedRealtime()
+                // An empty table is therefore a lost route only when something
+                // actually waits for it; otherwise the next real request
+                // rebuilds the route over the link that is still up, and the
+                // link restart below would only cost a handshake.
+                val idle = SystemClock.elapsedRealtime() - lastActivityAt > EXIT_IDLE_QUIET_MS
+                val noRoute = core.contains("paths 0") || core.contains("no exit path")
                 val pathLost = now - lastEstablishedAt > EXIT_PATH_SETTLE_MS &&
-                    core.contains("paths 0")
+                    noRoute && !idle
                 if (exitUnreachableCount == 0) {
                     // One line per outage with every link and its overlay
                     // state: the next report then shows whether the exit link
