@@ -1108,7 +1108,7 @@ class YggVpnService : VpnService() {
         startPathKeepAlive()
         goForeground(VpnState.STATUS_CONNECTED, "")
         if (!screenInteractive) {
-            scheduleWakeAlarm()
+            updateWakeAlarm()
             scheduleScreenPoll()
             // The screen may have gone off while the tunnel was still coming
             // up: the screen receiver fired before the supervisor existed, so
@@ -1133,9 +1133,14 @@ class YggVpnService : VpnService() {
         if (seconds <= 0) {
             stopPathKeepAlive()
             if (!screenInteractive) releaseWakeLock()
+            // Nothing holds the CPU any more: the slot is what wakes the loops.
+            if (!screenInteractive && isActive) updateWakeAlarm()
             return
         }
         startPathKeepAlive()
+        // The greeting holds the CPU and probes the exit on its own: the slot
+        // would only wake the phone for the same look.
+        if (!screenInteractive) updateWakeAlarm()
     }
 
     private fun startNode(identity: Identity, peers: List<PeerEntry>): Boolean {
@@ -1337,7 +1342,15 @@ class YggVpnService : VpnService() {
             onPoolEmpty = {
                 poolWorker.execute { refillPoolFromCache() }
             },
-            onBeforePeerDrop = { logLinkDrop() },
+            onBeforePeerDrop = {
+                logLinkDrop()
+                // The core drops every cached route when the last link of a
+                // peer is removed, so the table is empty until the next
+                // greeting rebuilds the exit path over the direct link. The
+                // health loop must not read that window as a lost exit and
+                // restart the link the sleep is meant to keep.
+                markRoutesReset()
+            },
         ).also {
             it.start(peers, prefs.pool())
             // A connect started from the panel can run with the screen already
@@ -1779,16 +1792,21 @@ class YggVpnService : VpnService() {
                     pauseForScreenOff()
                     return
                 }
-                if (current.screenOffExitOnly && !keepAliveActive(current)) {
+                if (current.screenOffExitOnly) {
                     // The peer calls go into the Go node, so they belong on the
                     // worker like every other peer edit. The executor keeps
                     // the order of a quick screen off/on pair.
                     //
-                    // The keepalive wins over this switch: the route to the
-                    // exit runs through the public peers, and dropping them
-                    // leaves the greeting without a path. The core then keeps
-                    // reporting the old hop count while nothing crosses it, and
-                    // the screen-on probe spends its budget on a dead route.
+                    // The keepalive used to win over this switch: the route to
+                    // the exit ran through the public peers, and dropping them
+                    // left the greeting without a path. That is no longer true.
+                    // ironwood drops the whole route table when the last link
+                    // of a peer is removed, so the first greeting after the
+                    // drop builds a new route, and the exit is a pinned peer of
+                    // this node: the new route is the direct link, one hop
+                    // instead of five. The greeting then holds that direct path
+                    // for the whole sleep, which is exactly what the two
+                    // switches promise together.
                     supervisor?.let { sup -> worker.execute { sup.setExitOnly(true) } }
                 }
             }
@@ -1827,11 +1845,7 @@ class YggVpnService : VpnService() {
             // phone for work it does not do. An exit profile keeps the slot
             // alive even with "auto replace" off: its health is what the alarm
             // is for as well.
-            if (prefs.settings().autoReplace || prefs.settings().exitActive()) {
-                scheduleWakeAlarm()
-            } else {
-                cancelWakeAlarm()
-            }
+            updateWakeAlarm()
             if (keepAliveActive()) {
                 // A parked CPU freezes the greeting thread, the route expires
                 // after a minute without traffic, and the wake then pays a link
@@ -2645,6 +2659,27 @@ class YggVpnService : VpnService() {
         // lock here would park it and the greeting would stop until the next
         // alarm slot, which is the outage this lock exists to prevent.
         if (!screenInteractive && !keepAliveActive()) releaseWakeLock()
+    }
+
+    /**
+     * Decides whether the screen-off slot is needed at all.
+     *
+     * The slot exists to give the peer supervisor and the exit poll one look
+     * while the CPU is parked. With the keepalive running the CPU is held by
+     * the wake lock and the exit is greeted every interval, so the slot adds
+     * nothing: it only writes one `WAKEUP` line per wake-up and brings the
+     * radio up for a check the greeting already did. The slot comes back the
+     * moment the keepalive is turned off.
+     */
+    private fun updateWakeAlarm() {
+        val current = prefs.settings()
+        if (!screenInteractive && current.keepAliveSec > 0 && !current.energySaving &&
+            current.exitActive()
+        ) {
+            cancelWakeAlarm()
+            return
+        }
+        scheduleWakeAlarm()
     }
 
     private fun scheduleWakeAlarm() {
