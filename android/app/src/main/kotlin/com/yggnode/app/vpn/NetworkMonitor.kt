@@ -54,8 +54,13 @@ class NetworkMonitor(
             if (synchronized(known) { network !in known }) return
             val reachesInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             val previous = synchronized(validated) { validated.put(network, reachesInternet) }
-            // The first answer is the baseline: only a change is worth a wake.
-            if (previous == null || previous == reachesInternet) return
+            if (previous == reachesInternet) return
+            // The first "no internet" answer is the baseline of a fresh network:
+            // only a change is worth a wake. The first "validated" answer is a
+            // change from the unknown state: the service may have parked its
+            // work on the "available" callback, which runs before the network
+            // has reported that it really carries traffic.
+            if (previous == null && !reachesInternet) return
             notify(
                 if (reachesInternet) {
                     "internet is back on ${describe(network)}"
@@ -111,6 +116,16 @@ class NetworkMonitor(
 
     /** True when at least one underlying network is currently available. */
     fun hasNetwork(): Boolean = synchronized(known) { known.isNotEmpty() }
+
+    /**
+     * True when at least one underlying network reaches the internet.
+     *
+     * A network that is up but not validated (no DHCP answer, a captive portal,
+     * a mobile link that lost its uplink) carries nothing: every dial on it
+     * waits for its timeout and fails. The service treats such a network as
+     * absent, so a dead uplink costs no retries at all.
+     */
+    fun hasInternet(): Boolean = synchronized(validated) { validated.containsValue(true) }
 
     /**
      * One line for a log: which networks are up and whether they carry traffic.

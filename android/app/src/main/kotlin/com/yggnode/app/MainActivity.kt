@@ -530,9 +530,10 @@ class MainActivity : FlutterActivity() {
                 if (key == Prefs.KEY_SETTINGS) {
                     val settings = prefs.settings()
                     ConnectionLog.enabled = settings.logging
-                    // The interval of the exit path greeting reaches a running
-                    // service at once; a stopped one reads it from the prefs.
-                    YggVpnService.setPathKeepAlive(settings.keepAliveSec)
+                    // The greeting loop reads the interval from the prefs on
+                    // every wait; this call re-applies the switches at once, so
+                    // a zero interval or "Save battery" stops it immediately.
+                    YggVpnService.setPathKeepAlive()
                 }
                 result.success(null)
             }

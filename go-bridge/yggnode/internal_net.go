@@ -468,6 +468,11 @@ var checkDNSNames = []string{
 // through the node and reports the address and the round-trip time. A plain
 // socket test would only prove the port is open; a name lookup proves the server
 // actually resolves.
+//
+// The servers are asked at the same time: a list is a fallback, and one silent
+// resolver must not hold the answer for the others. The wake probe waits for
+// the whole call, so a sequential walk would spend a full timeout per dead
+// server before it sees the live one.
 func (n *Node) CheckDNS(serversJSON string, timeoutMs int) string {
 	var servers []string
 	if err := json.Unmarshal([]byte(serversJSON), &servers); err != nil {
@@ -481,15 +486,75 @@ func (n *Node) CheckDNS(serversJSON string, timeoutMs int) string {
 	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 
-	out := make([]dnsCheck, 0, len(servers))
+	asked := make([]string, 0, len(servers))
 	for _, server := range servers {
 		server = strings.TrimSpace(server)
 		if server == "" {
 			continue
 		}
-		out = append(out, n.checkOneDNS(server, timeout))
+		asked = append(asked, server)
 	}
+	out := make([]dnsCheck, len(asked))
+	var wg sync.WaitGroup
+	for index := range asked {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			out[index] = n.checkOneDNS(asked[index], timeout)
+		}(index)
+	}
+	wg.Wait()
 	b, err := json.Marshal(out)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+// CheckDNSFirst asks every server at the same time and returns as soon as one
+// of them resolves. A list is a fallback, and the wake probe only needs one
+// proof that the overlay answers: waiting out a silent resolver would delay
+// every wake by its timeout. Servers still running when the call returns finish
+// in the background and their results are dropped.
+func (n *Node) CheckDNSFirst(serversJSON string, timeoutMs int) string {
+	var servers []string
+	if err := json.Unmarshal([]byte(serversJSON), &servers); err != nil {
+		return `[{"error":"bad server list"}]`
+	}
+	if timeoutMs < 500 {
+		timeoutMs = 3000
+	}
+	if timeoutMs > 15000 {
+		timeoutMs = 15000
+	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+
+	asked := make([]string, 0, len(servers))
+	for _, server := range servers {
+		server = strings.TrimSpace(server)
+		if server == "" {
+			continue
+		}
+		asked = append(asked, server)
+	}
+	if len(asked) == 0 {
+		return "[]"
+	}
+	results := make(chan dnsCheck, len(asked))
+	for _, server := range asked {
+		go func(server string) {
+			results <- n.checkOneDNS(server, timeout)
+		}(server)
+	}
+	collected := make([]dnsCheck, 0, len(asked))
+	for range asked {
+		item := <-results
+		collected = append(collected, item)
+		if item.OK {
+			break
+		}
+	}
+	b, err := json.Marshal(collected)
 	if err != nil {
 		return "[]"
 	}

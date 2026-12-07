@@ -4,6 +4,21 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.85] — 2026-12-07
+
+### Fixed
+
+- **A wake no longer throws away a route table that just proved it works.** The successful branches of the wake check dropped every path through `resetPaths`, and the next lookup then crossed a tree whose bloom filters had gone stale during the sleep: the panel said the overlay was up while `paths` stayed at zero and every resolver timed out for almost a minute; the table is now dropped only when the exit really failed to answer and its link is recreated anyway.
+- **One silent resolver is no longer a dead overlay.** The wake probe asked a single Yggdrasil resolver, so a dead first entry in the list recreated every peer link while the second entry was answering in a fifth of a second; the probe now asks the whole list and is satisfied by any answer.
+- **The resolver check asks every server at the same time.** A sequential walk spent a full timeout on each silent server before it reached the live one, which made the wake probe miss its budget and blame the links; the servers are now asked in parallel, and the wake probe returns as soon as one of them answers.
+- **A cached path expires in three minutes, not two hours.** ironwood never invalidates a route when a remote node moves in the tree, so after a long sleep the table held paths that carried nothing and the first request spent its whole budget on a blackholed route; a short timeout clears them before the wake, and the exit path stays alive through the keepalive greeting that refreshes it.
+- **The tunnel pauses its work while the uplink carries nothing.** Every timer, the keepalive greeting, the exit watch and the link restart kept dialling on a network that was up but not validated, and each dial only waited for its timeout; they now stand still until a validated network comes back, and the wake lock and the alarm are released for the pause.
+- **The keepalive no longer redials the links itself.** A greeting that failed twice in a row restarted the peer links on its own, in parallel with the health ladder, which kept the exit server busy through an outage; the loop now only asks the health check for a verdict and leaves the recovery ladder in one place.
+- **A failed probe no longer registers with the exit.** The registration ran on the way to the check instead of after it, so a wake with a cold radio re-registered and then failed; it now happens only when the probe answered, and the warm-up of the exit path waits for that registration.
+- **"Exit node only" waits for an actual exit.** The mode dropped the public peers whenever the switch was on, even with the exit itself off, and the keepalive that the screen-off mode promises could not run without an exit; both now require an active exit.
+- **The cross next to the exit peer no longer deletes it for good.** Dismissing the peer of a switched-off exit removed it from the list for good, because the switch was read as "the user wants it gone" on every rebuild; the peer now stays out until the exit is switched on again, and the switch brings it back pinned.
+- **"Save battery" turns off the exit path keepalive.** The switch promised a lighter screen-off mode but left the greeting loop and its wake lock running; it now stops both at once, and the hint says so instead of promising a keepalive that is off.
+
 ## [1.5.71] — 2026-12-05
 
 ### Fixed

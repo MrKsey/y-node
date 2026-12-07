@@ -306,26 +306,26 @@ func (n *Node) Start(cfgJSON string) error {
 	// layer of ironwood, so the interval is set there directly. A zero value
 	// resets the previous interval of a stopped node.
 	iwn.SetPeerKeepAliveInterval(time.Duration(sc.KeepAlive) * time.Second)
-	// A phone in Doze does not run the keepalive probe on schedule, and the
-	// system wakes it up only every few minutes. The upstream one-minute path
-	// timeout deleted the exit route between two wakes, so every wake began
-	// with "no exit path" and a rebuilt link.
+	// A phone in Doze does not run timers on schedule, and the system wakes it
+	// up only every few minutes. The upstream one-minute path timeout deleted
+	// the exit route between two wakes, so every wake began with "no exit path"
+	// and a rebuilt link.
 	//
-	// A long timeout is only free while something else refreshes the path that
-	// matters. ironwood never invalidates a cached path when a remote node
-	// moves in the tree: the path keeps pointing at a branch this node no
-	// longer belongs to, and every packet on it is lost without an error until
-	// the timer expires. With two hours of that a resolver of the "in use"
-	// list stays red long after the network healed, and only a reconnect
-	// brings it back. The keepalive of the exit refreshes that path on every
-	// round, so with a keepalive on the timeout can be short and every other
-	// path heals itself within minutes. Without one the long timeout stays:
-	// nothing else would hold the exit path across a sleep.
-	if sc.KeepAlive > 0 {
-		iwn.SetPathTimeout(3 * time.Minute)
-	} else {
-		iwn.SetPathTimeout(2 * time.Hour)
-	}
+	// The timeout is short either way. A cached path is only as good as the
+	// traffic that refreshes it: ironwood never invalidates a route when a
+	// remote node moves in the tree, so the path keeps pointing at a branch
+	// this node no longer belongs to and every packet on it is lost without an
+	// error until the timer expires. A phone that slept for hours then woke
+	// with a table full of paths that carried nothing, and the first request
+	// after the wake spent its whole budget on a blackholed route: the public
+	// resolvers stayed red until something recreated every link by hand. With
+	// a short timeout the stale paths are gone by the time the phone wakes, and
+	// the first packet starts a fresh lookup instead.
+	//
+	// The exit path does not need the long timeout: the keepalive greeting
+	// crosses it every interval and refreshes the timer, and without a greeting
+	// the route is dead anyway and a long timeout only hides that.
+	iwn.SetPathTimeout(3 * time.Minute)
 
 	c, err := core.New(nc.Certificate, n.logger, opts...)
 	if err != nil {
@@ -478,7 +478,7 @@ func (n *Node) ResetPaths() {
 		return
 	}
 	c.ResetPaths()
-	n.logger.emit("debug", "overlay routes were reset after the sleep")
+	n.logger.emit("debug", "overlay routes were reset")
 }
 
 // SetKeepAlive changes the interval between keepalive frames on an idle peer

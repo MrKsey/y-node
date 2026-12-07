@@ -323,4 +323,34 @@ void main() {
     expect(state.settings.exitDnsHidden, isFalse);
     expect(state.settings.dnsServers.first, '10.111.222.2');
   });
+
+  // The cross next to the peer of an exit node that is switched off is not a
+  // permanent delete either: the exit switch pins the link again.
+  test('a dismissed exit peer comes back with the exit switch', () async {
+    const profile = ExitProfile(
+      id: 'e1',
+      name: 'Exit',
+      address: '200::1',
+      peer: 'tls://203.0.113.10:13338?key=abc',
+      invite: 'invite',
+    );
+    final state = AppState();
+    state.settings = const AppSettings(
+      exitProfiles: [profile],
+      exitActiveId: 'e1',
+    );
+    state.peers = const [
+      PeerEntry(uri: 'tls://203.0.113.10:13338?key=abc', pinned: true),
+      PeerEntry(uri: 'tls://peer.example:1'),
+    ];
+
+    await state.dismissExitPeer();
+    expect(state.settings.exitPeerHidden, isTrue);
+    expect(state.peers.map((peer) => peer.uri), ['tls://peer.example:1']);
+
+    await state.setExitEnabled(true);
+    expect(state.settings.exitPeerHidden, isFalse);
+    expect(state.peers.first.pinned, isTrue);
+    expect(state.peers.first.uri, profile.peer);
+  });
 }

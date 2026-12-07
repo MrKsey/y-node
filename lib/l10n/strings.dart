@@ -607,14 +607,13 @@ class L10n {
     'energySaving': 'Save battery',
     'energySavingHint':
         'With the screen off, look at the peers every 15 minutes instead of '
-        'every 5 and stop refreshing the notification counters. Traffic keeps '
-        'full speed.',
+        'every 5, stop refreshing the notification counters, and turn off "Exit '
+        'path keepalive". Traffic keeps full speed.',
     'screenOffExitOnly': 'Keep only the exit node with the screen off',
     'screenOffExitOnlyHint':
         'While the screen is off, the public peers are dropped and only the '
         'exit node link stays up. They come back when the screen turns on. '
-        'With "Exit path keepalive" on, the peers are kept: the greeting to '
-        'the exit needs the route they carry. Needs an exit node.',
+        'Needs an exit node.',
     'screenOffDisconnect': 'Disconnect with the screen off',
     'screenOffDisconnectHint':
         'Close the tunnel when the screen goes off and rebuild it when the '

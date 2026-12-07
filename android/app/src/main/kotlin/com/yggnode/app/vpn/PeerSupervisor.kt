@@ -32,6 +32,10 @@ class PeerSupervisor(
      *  The drop line has to describe the links that are about to go: the core
      *  has already forgotten them by the time it reports the disconnect. */
     private val onBeforePeerDrop: () -> Unit = {},
+    /** True while an underlying network carries internet. A tick without one
+     *  only dials into a timeout, so the loop parks until the network is back
+     *  instead of spending the radio on attempts that cannot work. */
+    private val networkAvailable: () -> Boolean = { true },
 ) {
     private data class Runtime(
         val uri: String,
@@ -181,6 +185,13 @@ class PeerSupervisor(
         val now = android.os.SystemClock.elapsedRealtime()
         synchronized(lock) {
             if (on) {
+                // A switched-off exit has no mechanics: without this gate the
+                // mode still found the pinned peer left in the list and dropped
+                // every public peer for an exit the user had turned off.
+                if (!settingsProvider().exitActive()) {
+                    exitOnly = false
+                    return false
+                }
                 if (active.none { it.pinned }) {
                     // No exit node in the list: the switch has nothing to keep.
                     exitOnly = false
@@ -642,6 +653,26 @@ class PeerSupervisor(
             // tick, otherwise the caller would be told "done" with the state
             // read before it asked.
             val tickAtStart = tickRequested
+            // A tick without a network only dials into a timeout and can mark a
+            // healthy peer dead for a socket that never had a chance. The list
+            // stays as it is: the service asks for a real check once the uplink
+            // is back.
+            if (!networkAvailable()) {
+                synchronized(tickSignal) {
+                    if (tickCompleted < tickAtStart) tickCompleted = tickAtStart
+                    tickSignal.notifyAll()
+                }
+                synchronized(sleeper) {
+                    if (!checkRequested && running) {
+                        try {
+                            sleeper.wait(NETWORK_PAUSE_MS)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                    }
+                }
+                continue
+            }
             try {
                 tick(settings)
             } catch (t: Throwable) {
@@ -1115,5 +1146,10 @@ class PeerSupervisor(
         /** A peer dialled this recently is still handshaking, so a snapshot
          *  taken before the add must not be read as "the node lost it". */
         private const val RESTORE_FRESH_MS = 5_000L
+
+        /** How long the loop waits while there is no network at all. The check
+         *  request of the service wakes it earlier, so the value only bounds
+         *  the silence of a tunnel that has nowhere to dial. */
+        private const val NETWORK_PAUSE_MS = 60_000L
     }
 }

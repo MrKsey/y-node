@@ -1785,8 +1785,9 @@ class AppState extends ChangeNotifier {
     final active = _activeExitProfile(profiles);
     final wanted = <String>{};
     final uri = active?.peer.trim() ?? '';
-    // The peer the user removed while the exit was off stays out of the list
-    // until the exit is switched on again.
+    // A peer the user removed while the exit was off stays out of the list
+    // until the exit is switched on again. While the exit is on, its peer is
+    // pinned and cannot be removed: the exit needs that link.
     final hidden = !settings.exitEnabled && settings.exitPeerHidden;
     if (uri.isNotEmpty && !hidden) wanted.add(uri);
     // Every exit host stays out of the public pool: the node reaches those
@@ -1812,7 +1813,7 @@ class AppState extends ChangeNotifier {
         others.add(peer);
       }
     }
-    if (uri.isNotEmpty && seen.add(uri)) {
+    if (!hidden && uri.isNotEmpty && seen.add(uri)) {
       final geo = _exitGeo[_hostOf(uri)];
       final entry = PeerEntry(
         uri: uri,
