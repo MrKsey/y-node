@@ -73,6 +73,10 @@ class AppState extends ChangeNotifier {
   /// created while logging was still on by default.
   static const String _kLogDefaultOff = 'log_default_off';
 
+  /// One-shot switch that turns both screen-off modes on for installs that were
+  /// created while they were still off by default.
+  static const String _kScreenOffDefaults = 'screen_off_defaults';
+
   /// Set when the user ticked "Don't show again" in the browser hint dialog.
   static const String _kBrowserHintOff = 'browser_hint_off';
 
@@ -469,6 +473,19 @@ class AppState extends ChangeNotifier {
         await Native.write(_kSettings, _encode(settings.toJson()));
       }
       await Native.write(_kLogDefaultOff, '1');
+    }
+    // Both screen-off switches are on by default now. An install that was made
+    // while they were off keeps its saved values, so the change is applied once
+    // here; a later manual choice is kept.
+    if (stored[_kScreenOffDefaults] != '1') {
+      if (!settings.screenOffExitOnly || !settings.screenOffDisconnect) {
+        settings = settings.copyWith(
+          screenOffExitOnly: true,
+          screenOffDisconnect: true,
+        );
+        await Native.write(_kSettings, _encode(settings.toJson()));
+      }
+      await Native.write(_kScreenOffDefaults, '1');
     }
     final migrated = _withExitDnsFirst(
       _migrateExitDns(_migratePeerTimeouts(_migrateDns(settings))),

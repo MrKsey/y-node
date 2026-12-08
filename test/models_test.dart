@@ -64,24 +64,24 @@ void main() {
       expect(settings.effectiveDns, ['308:84:68:55::']);
     });
 
-    test('the startup switches default to off and survive a round-trip', () {
+    test('the screen-off switches default to on and survive a round-trip', () {
       const defaults = AppSettings();
       expect(defaults.connectOnLaunch, isFalse);
       expect(defaults.startOnBoot, isFalse);
-      expect(defaults.screenOffExitOnly, isFalse);
-      expect(defaults.screenOffDisconnect, isFalse);
+      expect(defaults.screenOffExitOnly, isTrue);
+      expect(defaults.screenOffDisconnect, isTrue);
 
       const settings = AppSettings(
         connectOnLaunch: true,
         startOnBoot: true,
-        screenOffExitOnly: true,
-        screenOffDisconnect: true,
+        screenOffExitOnly: false,
+        screenOffDisconnect: false,
       );
       final restored = AppSettings.fromJson(settings.toJson());
       expect(restored.connectOnLaunch, isTrue);
       expect(restored.startOnBoot, isTrue);
-      expect(restored.screenOffExitOnly, isTrue);
-      expect(restored.screenOffDisconnect, isTrue);
+      expect(restored.screenOffExitOnly, isFalse);
+      expect(restored.screenOffDisconnect, isFalse);
     });
   });
 

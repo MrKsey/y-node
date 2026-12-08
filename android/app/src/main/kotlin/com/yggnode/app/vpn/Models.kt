@@ -191,10 +191,10 @@ data class Settings(
     val startOnBoot: Boolean = false,
     /** With the screen off keep only the exit node link and drop the public
      *  peers, so the radio is not kept busy by the mesh while nobody watches. */
-    val screenOffExitOnly: Boolean = false,
+    val screenOffExitOnly: Boolean = true,
     /** With the screen off close the tunnel and rebuild it when the screen
      *  comes back. The service stays in the panel to hear the screen go on. */
-    val screenOffDisconnect: Boolean = false,
+    val screenOffDisconnect: Boolean = true,
 ) {
     /** The label sent to the exit node: the custom name or the device name. */
     fun exitLabel(deviceName: String): String {

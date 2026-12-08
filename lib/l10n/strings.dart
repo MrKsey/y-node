@@ -607,7 +607,8 @@ class L10n {
     'screenOffExitOnlyHint':
         'While the screen is off, the public peers are dropped and only the '
         'exit node link stays up. They come back when the screen turns on. '
-        'Needs an exit node.',
+        'Works when "Disconnect with the screen off" is off. Needs an exit '
+        'node.',
     'screenOffDisconnect': 'Disconnect with the screen off',
     'screenOffDisconnectHint':
         'Close the tunnel when the screen goes off and rebuild it when the '

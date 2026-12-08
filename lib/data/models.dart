@@ -1145,8 +1145,8 @@ class AppSettings {
     this.exitNodeName = '',
     this.connectOnLaunch = false,
     this.startOnBoot = false,
-    this.screenOffExitOnly = false,
-    this.screenOffDisconnect = false,
+    this.screenOffExitOnly = true,
+    this.screenOffDisconnect = true,
   });
 
   final int peerCount;
@@ -1310,8 +1310,8 @@ class AppSettings {
     exitNodeName: (json['exitNodeName'] as String?) ?? '',
     connectOnLaunch: (json['connectOnLaunch'] as bool?) ?? false,
     startOnBoot: (json['startOnBoot'] as bool?) ?? false,
-    screenOffExitOnly: (json['screenOffExitOnly'] as bool?) ?? false,
-    screenOffDisconnect: (json['screenOffDisconnect'] as bool?) ?? false,
+    screenOffExitOnly: (json['screenOffExitOnly'] as bool?) ?? true,
+    screenOffDisconnect: (json['screenOffDisconnect'] as bool?) ?? true,
   );
 
   Map<String, dynamic> toJson() => {
