@@ -353,4 +353,24 @@ void main() {
     expect(state.peers.first.pinned, isTrue);
     expect(state.peers.first.uri, profile.peer);
   });
+
+  // The spare pool is invisible in the UI. Treating a peer waiting there as
+  // already added is what made the plus button answer "already added" for a
+  // node that was not on the active list.
+  test(
+    'a peer from the pool can be added after another one is removed',
+    () async {
+      final state = AppState();
+      state.settings = const AppSettings(autoReplace: false);
+      state.peers = const [PeerEntry(uri: 'tls://peer.example:1')];
+      state.pool = const [PeerEntry(uri: 'tls://spare.example:1')];
+
+      await state.removePeer('tls://peer.example:1');
+      expect(state.peers, isEmpty);
+
+      expect(await state.addPeer('tls://spare.example:1'), isNull);
+      expect(state.peers.map((peer) => peer.uri), ['tls://spare.example:1']);
+      expect(state.pool, isEmpty);
+    },
+  );
 }

@@ -2572,11 +2572,16 @@ class AppState extends ChangeNotifier {
     final uri = rawUri.trim();
     if (!isValidPeerUri(uri)) return 'invalidUri';
     if (peers.any((peer) => peer.uri == uri)) return 'peerAlreadyExists';
-    if (pool.any((peer) => peer.uri == uri)) return 'peerAlreadyExists';
     // The same server over another transport is the same connection: keep one.
     if (peers.any((peer) => _hostOf(peer.uri) == _hostOf(uri))) {
       return 'peerAlreadyExists';
     }
+    // A spare peer waiting in the pool is not on the active list, so the user
+    // can pick it: adding it moves it out of the pool instead of failing.
+    pool = [
+      for (final peer in pool)
+        if (_hostOf(peer.uri) != _hostOf(uri)) peer,
+    ];
 
     PeerCandidate? match;
     for (final candidate in candidates) {

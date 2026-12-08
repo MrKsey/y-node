@@ -4,6 +4,12 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.6.1] — 2026-12-08
+
+### Fixed
+
+- **A peer that waits in the replacement pool can be added again.** The plus button treated any node from the hidden pool as already in the tunnel, so after removing a peer the next one could not be added and the list answered "already added" for a node it did not show; only the active list is checked now, and adding a spare moves it out of the pool.
+
 ## [1.6.0] — 2026-12-08
 
 ### Changed
