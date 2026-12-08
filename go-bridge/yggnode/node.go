@@ -326,16 +326,16 @@ func (n *Node) Start(cfgJSON string) error {
 	// crosses it every interval and refreshes the timer, and without a greeting
 	// the route is dead anyway and a long timeout only hides that.
 	iwn.SetPathTimeout(3 * time.Minute)
-	// A link that carried a packet waits for an answer before it is declared
-	// dead. Upstream gives that answer three seconds, which is a wired-link
-	// figure: a phone on a mobile network answers in five to ten seconds after
-	// an idle period, and a parked CPU reads the reply only when the next wake
-	// slot runs, tens of seconds later. With three seconds every such delay
-	// killed the socket with "i/o timeout" and the link was redialled although
-	// the peer was fine, which is the constant connect/disconnect churn the
-	// screen-off log is full of. A minute is longer than the gap between wake
-	// slots and still catches a peer that really went away, because the health
-	// check reads the live links separately.
+	// A link that carried a packet waits for an answer from the peer before it
+	// is declared dead. The deadline is an absolute time on the local socket,
+	// and a parked CPU does not read: the reply waits in the buffer, and the
+	// first read after a wake finds the deadline in the past. With the upstream
+	// three seconds every sleep longer than that killed the socket with
+	// "i/o timeout" although the peer had answered, and the link was redialled,
+	// which is the constant connect/disconnect churn the screen-off log is full
+	// of. A minute covers the gap between wake slots and still catches a peer
+	// that really went away, because the health check reads the live links
+	// separately.
 	iwn.SetPeerTimeout(time.Minute)
 
 	c, err := core.New(nc.Certificate, n.logger, opts...)

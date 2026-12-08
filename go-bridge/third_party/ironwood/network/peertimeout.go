@@ -5,17 +5,20 @@ import (
 	"time"
 )
 
-// peerTimeoutOverride is how long a link may stay silent after this node sent
-// it a packet before the link is declared dead.
+// peerTimeoutOverride is how long this node waits for an answer from a peer
+// after it sent that peer a non-keepalive packet, before the link is declared
+// dead. The wait is on our side: the peer is not told about it and keeps its
+// own timer on its side of the link.
 //
-// Upstream uses three seconds, which assumes a wired link and a machine that
-// never sleeps. A phone on a mobile network breaks both assumptions: the radio
-// takes seconds to answer after an idle period, and the CPU is parked between
-// wake slots, so a reply that arrived while the device slept is read long after
-// the deadline was armed. The link then fails with "i/o timeout" although the
-// peer is healthy, is redialled, and the fresh socket dies the same way a
-// minute later. The supervisor reports the churn as "link drop" lines while
-// the network is fine.
+// Upstream uses three seconds, which assumes a machine that never sleeps. The
+// read deadline is an absolute time on the local socket: a parked CPU does not
+// read, so a reply that arrived while the device slept waits in the socket
+// buffer, and the first read after a wake finds the deadline in the past and
+// fails with "i/o timeout" although the peer answered long ago. The link is
+// redialled, and the fresh socket dies the same way after the next sleep. The
+// supervisor reports the churn as "link drop" lines while the network is fine.
+// A minute covers the alarm slot that wakes the phone, so a deadline armed
+// before the sleep is still in the future when the read resumes.
 //
 // The default is zero, so upstream behaviour is kept unless a caller asks for
 // something else. A process runs one node, and the value is read when the core
