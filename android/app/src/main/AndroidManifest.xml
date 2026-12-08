@@ -9,6 +9,9 @@
     <!-- Keeps the CPU available for the Yggdrasil keepalives while the screen is
          off; the lock is taken for short stretches only. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Keeps the Wi-Fi radio out of power save while the screen is off: a
+         frame held until the next DTIM slot misses the peer read deadline. -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <!-- Lets the app ask for the battery optimisation exemption, without which
          Android may kill the tunnel in the background. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />

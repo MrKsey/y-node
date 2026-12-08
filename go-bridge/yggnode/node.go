@@ -326,6 +326,17 @@ func (n *Node) Start(cfgJSON string) error {
 	// crosses it every interval and refreshes the timer, and without a greeting
 	// the route is dead anyway and a long timeout only hides that.
 	iwn.SetPathTimeout(3 * time.Minute)
+	// A link that carried a packet waits for an answer before it is declared
+	// dead. Upstream gives that answer three seconds, which is a wired-link
+	// figure: a phone on a mobile network answers in five to ten seconds after
+	// an idle period, and a parked CPU reads the reply only when the next wake
+	// slot runs, tens of seconds later. With three seconds every such delay
+	// killed the socket with "i/o timeout" and the link was redialled although
+	// the peer was fine, which is the constant connect/disconnect churn the
+	// screen-off log is full of. A minute is longer than the gap between wake
+	// slots and still catches a peer that really went away, because the health
+	// check reads the live links separately.
+	iwn.SetPeerTimeout(time.Minute)
 
 	c, err := core.New(nc.Certificate, n.logger, opts...)
 	if err != nil {
@@ -375,6 +386,12 @@ func (n *Node) Start(cfgJSON string) error {
 	if ierr != nil {
 		n.logger.emit("warn", "internal network is unavailable: %v", ierr)
 	} else {
+		// The DNS router drops the route to a resolver that stopped answering,
+		// so the next lookup starts a fresh one. Only that destination is
+		// touched: the exit path and the other routes stay.
+		inner.resetPath = func(key ed25519.PublicKey) {
+			c.ResetPath(key)
+		}
 		n.mu.Lock()
 		n.inner = inner
 		n.mu.Unlock()

@@ -235,37 +235,42 @@ class PeerSupervisor(
                 onActiveChanged(active.toList())
                 return true
             }
-            if (suspended.isEmpty()) return false
-            val restored = suspended.toList()
-            suspended.clear()
-            var failed = 0
-            var restoredCount = 0
-            for (peer in restored) {
-                if (active.any { it.uri == peer.uri }) continue
-                try {
-                    node.addPeer(peer.uri)
-                } catch (t: Throwable) {
-                    // The network may still be coming up after the sleep. The
-                    // peer goes back to the list so the next tick tries again
-                    // instead of losing it until the tunnel is rebuilt.
-                    onLog("WARN", "could not restore ${peer.uri}, will retry: ${t.message}")
-                    suspended.add(peer)
-                    failed++
-                    continue
-                }
-                active.add(peer)
-                addedAt[peer.uri] = now
-                restoredCount++
-            }
-            onLog(
-                "INFO",
-                "screen on: $restoredCount peer(s) restored" +
-                    if (failed > 0) ", $failed to retry" else "",
-            )
-            if (restoredCount == 0) return false
-            onActiveChanged(active.toList())
-            return true
+            return restoreSuspendedLocked(now)
         }
+    }
+
+    /** Brings back every peer parked while the screen was off. */
+    private fun restoreSuspendedLocked(now: Long): Boolean {
+        if (suspended.isEmpty()) return false
+        val restored = suspended.toList()
+        suspended.clear()
+        var failed = 0
+        var restoredCount = 0
+        for (peer in restored) {
+            if (active.any { it.uri == peer.uri }) continue
+            try {
+                node.addPeer(peer.uri)
+            } catch (t: Throwable) {
+                // The network may still be coming up after the sleep. The
+                // peer goes back to the list so the next tick tries again
+                // instead of losing it until the tunnel is rebuilt.
+                onLog("WARN", "could not restore ${peer.uri}, will retry: ${t.message}")
+                suspended.add(peer)
+                failed++
+                continue
+            }
+            active.add(peer)
+            addedAt[peer.uri] = now
+            restoredCount++
+        }
+        onLog(
+            "INFO",
+            "screen on: $restoredCount peer(s) restored" +
+                if (failed > 0) ", $failed to retry" else "",
+        )
+        if (restoredCount == 0) return false
+        onActiveChanged(active.toList())
+        return true
     }
 
     /** Reads the live peer state and publishes the counts right away. */

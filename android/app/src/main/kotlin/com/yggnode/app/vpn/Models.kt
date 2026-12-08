@@ -171,7 +171,6 @@ data class Settings(
     val mtu: Int = 1280,
     val splitEnabled: Boolean = false,
     val splitApps: List<String> = emptyList(),
-    val energySaving: Boolean = false,
     val logging: Boolean = false,
     val probeTimeoutMs: Int = 8000,
     val probeBatch: Int = 5,
@@ -252,7 +251,6 @@ data class Settings(
         put("mtu", mtu)
         put("splitEnabled", splitEnabled)
         put("splitApps", JSONArray(splitApps))
-        put("energySaving", energySaving)
         put("logging", logging)
         put("probeTimeoutMs", probeTimeoutMs)
         put("probeBatch", probeBatch)
@@ -310,7 +308,6 @@ data class Settings(
                     splitApps = o.optJSONArray("splitApps")?.let { arr ->
                         buildList { for (i in 0 until arr.length()) add(arr.optString(i)) }
                     } ?: d.splitApps,
-                    energySaving = o.optBoolean("energySaving", d.energySaving),
                     logging = o.optBoolean("logging", d.logging),
                     probeTimeoutMs = o.optInt("probeTimeoutMs", d.probeTimeoutMs)
                         .coerceIn(3000, 20000),

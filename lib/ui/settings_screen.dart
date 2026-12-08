@@ -391,20 +391,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
             title: l10n.t('sectionPower'),
             children: [
               SwitchListTile(
-                value: settings.energySaving,
-                secondary: const Icon(Icons.battery_saver_rounded),
-                onChanged: (value) =>
-                    save(settings.copyWith(energySaving: value)),
-                title: Text(l10n.t('energySaving')),
-                subtitle: Text(
-                  l10n.t('energySavingHint'),
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              const Divider(height: 1),
-              SwitchListTile(
                 value: settings.screenOffExitOnly,
                 secondary: const Icon(Icons.vpn_lock_rounded),
                 onChanged: settings.exitActive

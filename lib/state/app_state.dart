@@ -76,20 +76,12 @@ class AppState extends ChangeNotifier {
   /// Set when the user ticked "Don't show again" in the browser hint dialog.
   static const String _kBrowserHintOff = 'browser_hint_off';
 
-  /// "1" once "Save battery" was switched on automatically for a low battery.
-  /// Cleared when the phone starts charging, so the next discharge may repeat
-  /// it, while a manual switch-off is not overridden over and over.
-  static const String _kEnergyAuto = 'energy_auto';
-
   /// The counters the service keeps for the Diagnostics block. A reset writes
   /// zero to the same key the service increments, so counting simply goes on.
   static const String _kWakeCount = 'wake_count';
   static const String _kWakeDay = 'wake_day';
   static const String _kScreenOffPauses = 'screen_off_pauses';
   static const String _kScreenOffDrops = 'screen_off_drops';
-
-  /// Below this level the app switches "Save battery" on by itself.
-  static const int _lowBatteryPercent = 15;
 
   /// How many candidates get the cheap TCP pass before the protocol probes.
   static const int _probePoolSize = 160;
@@ -922,7 +914,6 @@ class AppState extends ChangeNotifier {
     // The window is on screen again: a DNS check that was skipped while it was
     // hidden can run now.
     _maybeScheduleDnsCheck();
-    await applyLowBatteryMode();
     notifyListeners();
   }
 
@@ -1028,7 +1019,6 @@ class AppState extends ChangeNotifier {
   Future<void> refreshBattery() async {
     batteryExempt = await Native.isBatteryExempt();
     notificationsAllowed = await Native.hasNotificationPermission();
-    await applyLowBatteryMode();
     notifyListeners();
   }
 
@@ -1042,28 +1032,6 @@ class AppState extends ChangeNotifier {
         '${now.day.toString().padLeft(2, '0')}';
     if (stored[_kWakeDay] != today) return 0;
     return int.tryParse(stored[_kWakeCount] ?? '') ?? 0;
-  }
-
-  /// Turns "Save battery" on by itself when the phone is about to run flat.
-  ///
-  /// The switch is a user setting, so the automatic change happens once per
-  /// discharge: the stored flag is cleared as soon as the phone is charging
-  /// again, which makes the next low battery start a new round instead of
-  /// fighting a switch the user turned off in the meantime.
-  Future<void> applyLowBatteryMode() async {
-    final state = await Native.batteryState();
-    if (state.level < 0) return;
-    if (state.charging) {
-      if (await Native.read(_kEnergyAuto) == '1') {
-        await Native.write(_kEnergyAuto, '');
-      }
-      return;
-    }
-    if (state.level > _lowBatteryPercent) return;
-    if (settings.energySaving) return;
-    if (await Native.read(_kEnergyAuto) == '1') return;
-    await Native.write(_kEnergyAuto, '1');
-    await saveSettings(settings.copyWith(energySaving: true));
   }
 
   // ------------------------------------------------------------------

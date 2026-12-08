@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.VpnService
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -69,16 +70,16 @@ class YggVpnService : VpnService() {
         /** While the screen is off the CPU is allowed to suspend, and the Go
          *  timers of the node — the peer supervisor and the exit health loop —
          *  then run only when something else wakes the device. The alarm buys
-         *  them a short slot every five minutes; traffic wakes the CPU by
-         *  itself, so this is a keep-alive for the idle case, not part of the
-         *  data path. A dead peer is allowed to sit for a while at night: the
-         *  data path only needs one live link, and the supervisor swaps the
-         *  rest on the next slot. */
-        private const val SCREEN_OFF_WAKEUP_INTERVAL_MS = 300_000L
-
-        /** With "Save battery" the timers are allowed to lag much more: the
-         *  tunnel itself does not depend on them, only their freshness does. */
-        private const val SCREEN_OFF_WAKEUP_INTERVAL_SAVING_MS = 900_000L
+         *  them a short slot once a minute; traffic wakes the CPU by itself, so
+         *  this is a keep-alive for the idle case, not part of the data path.
+         *
+         *  Five minutes was too long: a TCP link of the overlay carries nothing
+         *  while the phone sleeps, and the NAT of a mobile carrier forgets the
+         *  mapping in a minute or two. The server then closes the socket, the
+         *  phone wakes to a dead link, redials it, and the cycle repeats for
+         *  the whole screen-off stretch. A slot a minute keeps the mapping and
+         *  the link alive at a fraction of the cost of a permanent wake lock. */
+        private const val SCREEN_OFF_WAKEUP_INTERVAL_MS = 60_000L
 
         /** How long the screen may stay off before the peer links are recreated
          *  on wake. Shorter sleeps are handled by the wake alarm; a longer one
@@ -158,11 +159,6 @@ class YggVpnService : VpnService() {
          *  cost the exit session. */
         private const val ROUTES_SETTLE_MS = 45_000L
 
-        /** The shortest gap between two route table drops caused by a failed
-         *  DNS check. A resolver that is really down would otherwise drop the
-         *  table on every check of the settings screen. */
-        private const val DNS_RESET_GAP_MS = 60_000L
-
         /** How long without app traffic still counts as "nothing needs the
          *  exit". With the screen off the radio parks between slots, and a
          *  greeting that times out while no packet is waiting says nothing
@@ -207,16 +203,17 @@ class YggVpnService : VpnService() {
          *  itself be waking up. */
         private const val OVERLAY_PROBE_SETTLE_MS = 1_500L
 
-        /** The first overlay check of a wake. The user is looking at the screen
-         *  at that moment, and a route that is really live answers in a couple
-         *  of seconds; a miss only decides that the links are recreated, so it
-         *  must not cost the full budget. */
-        private const val OVERLAY_PROBE_WAKE_MS = 2_000L
-
-        /** The budget of one resolver of the post-wake warm-up. The check is
-         *  the same request the DNS tab makes; the app queries that follow
-         *  then find a path that is already built. */
-        private const val WARM_DNS_MS = 5_000L
+        /** The first overlay check of a wake.
+         *
+         *  Two seconds used to be the budget here, on the reasoning that a live
+         *  route answers at once. A phone that slept for a while breaks that: the
+         *  radio is in power save, the first packet pays for waking it, and the
+         *  path may have expired so the request has to build a new one across a
+         *  tree that moved during the sleep. A two-second miss then restarted
+         *  every link, and the fresh links had to rebuild the whole tree view:
+         *  the next few minutes every name timed out while the overlay was up on
+         *  paper. Ten seconds of patience is cheaper than that. */
+        private const val OVERLAY_PROBE_WAKE_MS = 10_000L
 
         /** How long one wait of the post-restart exit probe lasts. The radio of
          *  a sleeping phone comes up after the CPU, so the fresh link may need
@@ -321,8 +318,8 @@ class YggVpnService : VpnService() {
         /**
          * Re-applies the exit path keepalive after the settings changed. The
          * loop reads the interval from the prefs on every wait, so the new
-         * value applies at once; a zero interval or "Save battery" stops the
-         * loop and drops the CPU lock it held.
+         * value applies at once; a zero interval stops the loop and drops the
+         * CPU lock it held.
          */
         fun setPathKeepAlive() {
             instance?.applyPathKeepAlive()
@@ -797,12 +794,6 @@ class YggVpnService : VpnService() {
     @Volatile
     private var lastKeepAliveOkAt = 0L
 
-    /** When a failed DNS check last dropped the route table, elapsed-realtime
-     *  millis. A resolver that is really down must not pay that price on every
-     *  check of the settings screen. */
-    @Volatile
-    private var lastDnsResetAt = 0L
-
     /** True once the sleeping radio was reported for the current screen-off
      *  stretch, so one line per stretch is written instead of one per slot. */
     private var screenOffProbeQuiet = false
@@ -838,6 +829,9 @@ class YggVpnService : VpnService() {
     private var lastNotificationKey: String? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
+
+    /** Keeps the Wi-Fi radio out of power save while the CPU is held. */
+    private var wifiLock: WifiManager.WifiLock? = null
     private var wakeAlarm: AlarmManager? = null
     private var wakePending: PendingIntent? = null
     private val releaseWakeLockRunnable = Runnable { releaseWakeLockIfIdle() }
@@ -1151,6 +1145,10 @@ class YggVpnService : VpnService() {
             if (settings.exitActive() && settings.screenOffExitOnly) {
                 supervisor?.setExitOnly(true)
             }
+            // A tunnel started with the screen already off gets no screen
+            // event: the lock is taken here so the peer answers on time from
+            // the first packet instead of waiting for a wake-up slot.
+            if (shouldHoldCpu(settings)) acquireWakeLock()
         }
         ConnectionLog.append("SERVICE", "tunnel established")
     }
@@ -1159,15 +1157,15 @@ class YggVpnService : VpnService() {
      * Re-applies the exit path keepalive after the settings changed.
      *
      * The loop re-reads the interval from the prefs on every wait, so a new
-     * value applies to the next greeting; a zero interval, "Save battery" or a
-     * switched-off exit node stop it here. The CPU lock the greeting held goes
-     * with the loop: keeping it would make the battery saver hold the device
-     * awake for a thread that no longer runs.
+     * value applies to the next greeting; a zero interval or a switched-off
+     * exit node stops it here. The CPU lock the greeting held goes with the
+     * loop: keeping it would hold the device awake for a thread that no longer
+     * runs.
      */
     private fun applyPathKeepAlive() {
         startPathKeepAlive()
         if (screenInteractive) return
-        releaseWakeLockIfIdle()
+        if (shouldHoldCpu()) acquireWakeLock() else releaseWakeLockIfIdle()
         if (isActive) updateWakeAlarm()
     }
 
@@ -1742,7 +1740,7 @@ class YggVpnService : VpnService() {
                 // The network is back: the alarm and the keepalive have to run
                 // again, and the exit health is worth one look right away.
                 scheduleWakeAlarm()
-                if (!screenInteractive && keepAliveActive()) acquireWakeLock()
+                if (shouldHoldCpu()) acquireWakeLock()
                 requestExitCheck()
                 try {
                     node.retryPeersNow()
@@ -1811,30 +1809,6 @@ class YggVpnService : VpnService() {
      * answers "yes": refusing to work on a guess would be worse than a failed
      * dial.
      */
-    /**
-     * Rebuilds the paths to the resolvers right after a wake.
-     *
-     * A phone that slept keeps the routes built before the sleep: ironwood
-     * never invalidates them when the tree moves, and the timers that would
-     * drop them do not run while the CPU is parked. The first query of an app
-     * then goes into a path that carries nothing and waits for its whole
-     * timeout, which is the half-minute of silence after the screen comes on.
-     * One check per resolver either proves its route or makes
-     * [retryDeadResolvers] drop the stale table and ask again on a fresh one,
-     * so the app finds a working path instead of paying that timeout itself.
-     */
-    private fun warmResolvers() {
-        if (!isActive || stopping) return
-        val servers = prefs.settings().dnsServers
-        if (servers.isEmpty()) return
-        try {
-            val raw = node.checkDNS(JSONArray(servers).toString(), WARM_DNS_MS)
-            retryDeadResolvers(raw, WARM_DNS_MS.toInt())
-        } catch (t: Throwable) {
-            ConnectionLog.append("DEBUG", "resolver warm-up failed: ${t.message}")
-        }
-    }
-
     private fun hasUnderlyingNetwork(): Boolean = networkMonitor?.hasInternet() ?: true
 
     /**
@@ -1933,13 +1907,11 @@ class YggVpnService : VpnService() {
             // alive even with "auto replace" off: its health is what the alarm
             // is for as well.
             updateWakeAlarm()
-            if (keepAliveActive()) {
-                // A parked CPU freezes the greeting thread, the route expires
-                // after a minute without traffic, and the wake then pays a link
-                // restart. Holding the CPU while the screen is off is exactly
-                // the battery cost the keepalive switch buys: the exit stays
-                // reachable the whole night, and the screen coming on finds the
-                // same link instead of rebuilding it.
+            if (shouldHoldCpu(current)) {
+                // A parked CPU and a power-saving radio both miss the peer's
+                // read deadline: it closes the link and the wake then pays a
+                // restart. Holding both keeps the same link overnight, which is
+                // the whole point of the switch below.
                 acquireWakeLock()
             } else {
                 releaseWakeLock()
@@ -2010,10 +1982,6 @@ class YggVpnService : VpnService() {
                 // looked healthy while every resolver timed out until something
                 // recreated the links.
                 node.warmExit()
-                // The exit path answered, but the resolvers of the tunnel are
-                // other nodes with routes of their own, and those were not
-                // touched while the phone slept.
-                warmResolvers()
                 supervisor?.let { sup -> worker.execute { sup.setExitOnly(false) } }
                 return
             }
@@ -2056,9 +2024,6 @@ class YggVpnService : VpnService() {
                         // stale during the sleep. Warming the association keeps
                         // the first DNS query after the wake inside its budget.
                         node.warmExit()
-                        // The exit path is live; the resolvers are separate
-                        // destinations whose routes went stale in the sleep.
-                        warmResolvers()
                         ConnectionLog.append(
                             "INFO",
                             "the exit answers after $reason, keeping the peer links",
@@ -2146,7 +2111,6 @@ class YggVpnService : VpnService() {
                     // filters went stale during the sleep, and every resolver
                     // timed out until the links were recreated by hand.
                     sup.setExitOnly(false)
-                    warmResolvers()
                     return@execute
                 }
                 // The peers dropped by the "exit node only" mode are restored
@@ -2161,7 +2125,6 @@ class YggVpnService : VpnService() {
                 sleepQuietly(OVERLAY_PROBE_SETTLE_MS)
                 if (probeOverlay()) {
                     ConnectionLog.append("INFO", "the overlay answers again after the link restart")
-                    warmResolvers()
                     return@execute
                 }
                 ConnectionLog.append(
@@ -2378,23 +2341,23 @@ class YggVpnService : VpnService() {
     }
 
     /**
-     * Repeats the resolvers of a check that did not answer, on a fresh route
+     * Repeats the resolvers of a check that did not answer, on the same route
      * table.
      *
-     * ironwood never invalidates a cached path when a remote node moves in the
-     * tree: the path keeps pointing at a branch this node no longer belongs to,
-     * and every query on it is lost without an error until the timer expires.
-     * The exit path survives that because the keepalive touches it every
-     * round; a resolver of the "in use" list is asked rarely enough to sit on a
-     * dead path for its whole timeout, which is what kept the list red long
-     * after the overlay healed. One lookup on a fresh table answers at once, so
-     * the check retries the failed servers instead of reporting them dead.
+     * A resolver of the "in use" list is asked rarely enough to sit on a path
+     * that no longer answers, and the first query after a sleep can be the one
+     * that builds that path. A second query gives it another chance and costs
+     * one timeout, which is cheap next to what a table reset costs.
      *
-     * The table is dropped only when another server of the same check answered:
-     * a check that is entirely red says nothing about one route, and dropping
-     * the table then would only cost the exit path. The drop is announced with
-     * [markRoutesReset], otherwise the empty table reads to the health loop as a
-     * lost exit path and restarts the links.
+     * The table is deliberately kept. Dropping it here used to look like the
+     * fix for a resolver that stayed red after the overlay healed, but the drop
+     * is global: every other path goes with it, and a fresh lookup has to cross
+     * a tree whose bloom filters went stale during the sleep. After a wake that
+     * left the overlay answering, one silent resolver in the list dropped the
+     * table and the whole tunnel went dark for the next minute while the tree
+     * caught up, including the plain addresses that never needed a resolver.
+     * A dead path to one resolver expires on its own and is rebuilt by the next
+     * query; the other paths are not its collateral.
      */
     private fun retryDeadResolvers(raw: String, timeoutMs: Int): String {
         val results = try {
@@ -2414,15 +2377,9 @@ class YggVpnService : VpnService() {
             if (server.isNotEmpty()) failed.add(server)
         }
         if (!answered || failed.isEmpty()) return raw
-        val now = SystemClock.elapsedRealtime()
-        if (lastDnsResetAt > 0L && now - lastDnsResetAt < DNS_RESET_GAP_MS) return raw
-        lastDnsResetAt = now
-        node.resetPaths()
-        markRoutesReset()
-        worker.execute { node.warmExit() }
         ConnectionLog.append(
             "DEBUG",
-            "dns: ${failed.size} resolver(s) did not answer, retrying on a fresh route table",
+            "dns: ${failed.size} resolver(s) did not answer, asking again",
         )
         val retried = try {
             JSONArray(node.checkDNS(JSONArray(failed).toString(), timeoutMs.toLong()))
@@ -2440,7 +2397,7 @@ class YggVpnService : VpnService() {
         if (byServer.isEmpty()) return raw
         ConnectionLog.append(
             "DEBUG",
-            "dns: $revived of ${failed.size} resolver(s) answered on a fresh route table",
+            "dns: $revived of ${failed.size} resolver(s) answered on the second try",
         )
         val merged = JSONArray()
         for (index in 0 until results.length()) {
@@ -2756,9 +2713,34 @@ class YggVpnService : VpnService() {
             if (!lock.isHeld) lock.acquire()
         } catch (_: Exception) {
         }
+        // A parked CPU cannot answer in time, and neither can a radio that
+        // holds the frame until the next DTIM slot. Both locks are taken and
+        // released together: they serve the same purpose.
+        acquireWifiLock()
+    }
+
+    private fun acquireWifiLock() {
+        val lock = wifiLock ?: run {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wm.createWifiLock(mode, "Y-Node::tunnel")
+                .apply { setReferenceCounted(false) }
+                .also { wifiLock = it }
+        }
+        try {
+            if (!lock.isHeld) lock.acquire()
+        } catch (_: Exception) {
+        }
     }
 
     private fun releaseWakeLock() {
+        releaseWifiLock()
         val lock = wakeLock ?: return
         try {
             if (lock.isHeld) lock.release()
@@ -2767,26 +2749,35 @@ class YggVpnService : VpnService() {
         wakeLock = null
     }
 
+    private fun releaseWifiLock() {
+        val lock = wifiLock ?: return
+        try {
+            if (lock.isHeld) lock.release()
+        } catch (_: Exception) {
+        }
+        wifiLock = null
+    }
+
     private fun releaseWakeLockIfIdle() {
-        // The keepalive owns the CPU while the screen is off: releasing the
-        // lock here would park it and the greeting would stop until the next
-        // alarm slot, which is the outage this lock exists to prevent.
-        if (!screenInteractive && !keepAliveActive()) releaseWakeLock()
+        // The lock owns the CPU and the radio while the screen is off: releasing
+        // it here would park the CPU and the peer would close the link after
+        // its three-second read deadline, which is the churn this lock exists
+        // to prevent.
+        if (!shouldHoldCpu()) releaseWakeLock()
     }
 
     /**
      * Decides whether the screen-off slot is needed at all.
      *
      * The slot exists to give the peer supervisor and the exit poll one look
-     * while the CPU is parked. With the keepalive running the CPU is held by
-     * the wake lock and the exit is greeted every interval, so the slot adds
-     * nothing: it only writes one `WAKEUP` line per wake-up and brings the
-     * radio up for a check the greeting already did. The slot comes back the
-     * moment the keepalive is turned off.
+     * while the CPU is parked. With the CPU held by the wake lock the loops run
+     * on their own timers, so the slot adds nothing: it only writes one
+     * `WAKEUP` line per wake-up and brings the radio up for a check the loops
+     * already did. The slot comes back the moment the lock is given up.
      */
     private fun updateWakeAlarm() {
         val current = prefs.settings()
-        if (!screenInteractive && keepAliveActive(current)) {
+        if (shouldHoldCpu(current)) {
             cancelWakeAlarm()
             return
         }
@@ -2826,15 +2817,8 @@ class YggVpnService : VpnService() {
         }
     }
 
-    /** A minute of keep-alive normally, five with "Save battery" on. The value
-     *  is read from the prefs every time so a toggle applies to the next slot
-     *  without waiting for a reconnect. */
-    private fun wakeupIntervalMs(): Long =
-        if (prefs.settings().energySaving) {
-            SCREEN_OFF_WAKEUP_INTERVAL_SAVING_MS
-        } else {
-            SCREEN_OFF_WAKEUP_INTERVAL_MS
-        }
+    /** A minute of keep-alive while the screen is off. */
+    private fun wakeupIntervalMs(): Long = SCREEN_OFF_WAKEUP_INTERVAL_MS
 
     private fun cancelWakeAlarm() {
         val pending = wakePending ?: return
@@ -2922,8 +2906,8 @@ class YggVpnService : VpnService() {
                 } catch (t: Throwable) {
                     ConnectionLog.append("WARN", "stats push failed: ${t.message}")
                 }
-                // One second only for a visible window without "Save battery":
-                // that is the only case where a human watches the counters.
+                // One second only for a visible window: that is the only case
+                // where a human watches the counters.
                 // With the window hidden the notification is the only consumer,
                 // and with the screen off nothing is drawn at all: the loop then
                 // waits for `wakeStats` instead of polling, so the CPU is not
@@ -2933,7 +2917,7 @@ class YggVpnService : VpnService() {
                     // Nothing draws the numbers while the screen is off, so the
                     // loop parks until `wakeStats` and costs no wake-up at all.
                     !screenInteractive -> 0L
-                    visible && !settings.energySaving -> 1_000L
+                    visible -> 1_000L
                     // Hidden window: the panel is the only consumer and it is
                     // redrawn at `HIDDEN_STATS_INTERVAL_MS` anyway. The tick has
                     // to be no slower than that, otherwise the counters in the
@@ -3080,12 +3064,12 @@ class YggVpnService : VpnService() {
                 // exit session the next slot needs. Nothing is checked until an
                 // app sends something again.
                 val idle = SystemClock.elapsedRealtime() - lastActivityAt > EXIT_IDLE_QUIET_MS
-                // The keepalive holds the CPU while the screen is off, so a
+                // The wake lock holds the CPU while the screen is off, so a
                 // timed-out probe is a dead route, not a parked radio: the
                 // recovery ladder has to see it instead of clearing the
                 // counters and waiting for the next alarm slot.
                 val sleepingRadio = probeTimeout && !screenInteractive && idle &&
-                    !exitPathGone(current) && !keepAliveActive(current)
+                    !exitPathGone(current) && !shouldHoldCpu(current)
                 if (probeError.isEmpty()) screenOffProbeQuiet = false
                 val probeCold = probeTimeout && !sleepingRadio && !exitPathGone(current) &&
                     !exitColdOnce
@@ -3212,7 +3196,20 @@ class YggVpnService : VpnService() {
      * restart of the links.
      */
     private fun keepAliveActive(current: Settings = prefs.settings()): Boolean =
-        current.keepAliveSec > 0 && !current.energySaving && current.exitActive()
+        current.keepAliveSec > 0 && current.exitActive()
+
+    /**
+     * True when the service must hold the CPU and the radio with the screen
+     * off.
+     *
+     * A parked CPU cannot answer a peer inside the three-second read deadline
+     * the other side arms after its own packet: the peer closes the link, the
+     * core rebuilds the tree, and the first request after a wake waits a
+     * minute. The exit keepalive was the first owner of this lock; a plain
+     * tunnel needs it for the same reason.
+     */
+    private fun shouldHoldCpu(current: Settings = prefs.settings()): Boolean =
+        isActive && !stopping && !screenInteractive
 
     /**
      * Keeps the route to the exit alive with one SOCKS greeting every
@@ -3231,8 +3228,7 @@ class YggVpnService : VpnService() {
      * with a growing pause. This loop never redials by itself: two mechanisms
      * dialling the same node kept the exit server busy through an outage.
      * Without a network the loop stays silent: nothing can leave the phone, so
-     * a greeting would only spend its timeout. Zero turns the loop off, and
-     * "Save battery" does the same.
+     * a greeting would only spend its timeout. Zero turns the loop off.
      */
     private fun startPathKeepAlive() {
         stopPathKeepAlive()
@@ -3729,9 +3725,7 @@ class YggVpnService : VpnService() {
                 transitPeers = transitPeers,
             )
         }
-        if (screenInteractive || !settings.energySaving) {
-            updateNotification()
-        }
+        updateNotification()
     }
 
     // ------------------------------------------------------------------

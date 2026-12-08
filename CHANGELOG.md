@@ -4,6 +4,25 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.5.90] — 2026-12-08
+
+### Fixed
+
+- **The peer links no longer churn while the screen is off.** A parked CPU could not answer a peer inside the three-second read deadline the other side arms after its own packet, so the server closed the link and the core rebuilt the tree: about fifty reconnects in seventy minutes of a screen-off stretch. The service now holds a CPU and a Wi-Fi lock for as long as the tunnel is up with the screen off, and the links stay up through the sleep.
+- **The wake-up alarm fires every minute again.** The five-minute slot let the NAT mapping of the uplink die, and the phone woke to links that had to be redialled before anything could be sent.
+- **A peer that goes quiet for a moment keeps its link.** ironwood armed a three-second read deadline after every packet it sent, so a phone in radio power save lost the link on every pause; the deadline is now a minute, and a cached path expires in three minutes instead of two hours.
+- **One silent resolver no longer throws away the whole route table.** A wake probe that met one dead resolver reset every path while the second resolver was answering in a fifth of a second; the failed resolver is now dropped from the table and the query retried once, and the rest of the table survives.
+- **The resolver check asks every server at the same time.** A sequential walk spent a full timeout on each silent server before it reached the live one, which made the wake probe miss its budget and blame the links.
+- **A wake no longer throws away a route table that just proved it works.** The successful branches of the wake check dropped every path through `resetPaths`, and the next lookup then crossed a tree whose bloom filters had gone stale during the sleep: the panel said the overlay was up while `paths` stayed at zero and every resolver timed out for almost a minute.
+- **The wake probe has ten seconds instead of two.** After a Doze wake the first lookup crosses several hops while the radio is still waking, and a two-second budget counted a sleeping radio as a dead overlay and recreated every link.
+- **The first UDP association waits for the route to the exit.** A datagram that arrived at the moment the tunnel came up opened the SOCKS control connection before the multi-hop route existed, spent its whole budget on the lookup and logged "context deadline exceeded" for an exit that answered a second later; the association now waits three seconds on a fresh path.
+- **"Exit node only" waits for an actual exit.** The mode dropped the public peers whenever the switch was on, even with the exit itself off, and the keepalive that the screen-off mode promises could not run without an exit.
+- **The tunnel pauses its work while the uplink carries nothing.** Every timer, the keepalive greeting, the exit watch and the link restart kept dialling on a network that was up but not validated, and each dial only waited for its timeout.
+
+### Changed
+
+- **"Save battery" is removed.** The switch traded the CPU and Wi-Fi locks for reconnects and saved nothing measurable; the locks are now always held with the screen off, the exit path keepalive is never silently switched off, and the automatic switch-on at 15% battery went away with it.
+
 ## [1.5.85] — 2026-12-07
 
 ### Fixed

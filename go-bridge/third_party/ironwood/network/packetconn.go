@@ -304,3 +304,15 @@ func (pc *PacketConn) ResetPaths() {
 		pc.core.router.pathfinder._resetPaths()
 	})
 }
+
+// ResetPath drops the cached route to one destination. A caller that knows
+// which destination stopped answering uses this instead of ResetPaths: the
+// other destinations keep their routes, and only this one starts a fresh
+// lookup on its next packet.
+func (pc *PacketConn) ResetPath(dest []byte) {
+	var k publicKey
+	copy(k[:], dest)
+	pc.core.router.Act(nil, func() {
+		pc.core.router.pathfinder._resetPath(k)
+	})
+}

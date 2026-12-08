@@ -27,6 +27,9 @@ func configDefaults() Option {
 		c.routerTimeout = 5 * time.Minute
 		c.peerKeepAliveDelay = time.Second
 		c.peerTimeout = 3 * time.Second
+		if d := PeerTimeoutOverride(); d > 0 {
+			c.peerTimeout = d
+		}
 		c.peerMaxMessageSize = defaultMaxMessageSize
 		c.bloomTransform = func(key ed25519.PublicKey) ed25519.PublicKey { return key }
 		c.pathNotify = func(key ed25519.PublicKey) {}

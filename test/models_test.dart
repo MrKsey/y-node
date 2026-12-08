@@ -17,7 +17,6 @@ void main() {
         mtu: 1400,
         splitEnabled: true,
         splitApps: ['com.android.chrome'],
-        energySaving: true,
         logging: false,
         probeTimeoutMs: 6000,
         probeBatch: 4,

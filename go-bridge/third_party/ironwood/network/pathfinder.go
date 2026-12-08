@@ -285,6 +285,26 @@ func (pf *pathfinder) _resetPaths() {
 	}
 }
 
+// _resetPath drops the cached route to one destination. A path that outlived
+// its traffic is the one failure the core cannot see: the route is not marked
+// broken, the packets written into it are simply lost, and the caller waits for
+// its timeout. Dropping the whole table for it costs every other destination,
+// so a caller that knows which destination stopped answering drops only that
+// one and lets the next packet start a fresh lookup.
+func (pf *pathfinder) _resetPath(dest publicKey) {
+	info, isIn := pf.paths[dest]
+	if !isIn {
+		return
+	}
+	if info.timer != nil {
+		info.timer.Stop()
+	}
+	if info.traffic != nil {
+		freeTraffic(info.traffic)
+	}
+	delete(pf.paths, dest)
+}
+
 func (pf *pathfinder) _resetTimeout(key publicKey) {
 	// Note: We should call this when we receive a packet from this destination
 	// We should *not* reset just because we tried to send a packet

@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
-import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -382,15 +381,6 @@ class MainActivity : FlutterActivity() {
 
             "isBatteryExempt" -> result.success(isBatteryExempt())
 
-            "batteryState" -> {
-                // The level and the charging flag let the app switch "Save
-                // battery" on by itself when the phone is about to run flat.
-                val manager = getSystemService(BATTERY_SERVICE) as? BatteryManager
-                val level = manager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-                val charging = manager?.isCharging ?: false
-                result.success(mapOf("level" to level, "charging" to charging))
-            }
-
             "requestBatteryExemption" -> {
                 requestBatteryExemption()
                 result.success(null)
@@ -532,7 +522,7 @@ class MainActivity : FlutterActivity() {
                     ConnectionLog.enabled = settings.logging
                     // The greeting loop reads the interval from the prefs on
                     // every wait; this call re-applies the switches at once, so
-                    // a zero interval or "Save battery" stops it immediately.
+                    // a zero interval stops it immediately.
                     YggVpnService.setPathKeepAlive()
                 }
                 result.success(null)

@@ -548,8 +548,7 @@ class L10n {
         'core from expiring after a minute without traffic. While the screen '
         'is off the service holds the CPU so the greeting really runs: the '
         'exit connection stays up all night and the screen coming on finds it '
-        'already answering. 0 turns it off, and "Save battery" also turns it '
-        'off. Needs an exit node.',
+        'already answering. 0 turns it off. Needs an exit node.',
     'keepAliveOff': 'Off',
     'exitOptionsNeedExit':
         'Needs an exit node: choose one on the Exit node screen.',
@@ -604,11 +603,6 @@ class L10n {
         'larger value risks silent packet loss. Change it only if you know the '
         'path is clean.',
     'sectionPower': 'Power',
-    'energySaving': 'Save battery',
-    'energySavingHint':
-        'With the screen off, look at the peers every 15 minutes instead of '
-        'every 5, stop refreshing the notification counters, and turn off "Exit '
-        'path keepalive". Traffic keeps full speed.',
     'screenOffExitOnly': 'Keep only the exit node with the screen off',
     'screenOffExitOnlyHint':
         'While the screen is off, the public peers are dropped and only the '
@@ -670,8 +664,7 @@ class L10n {
     'transitPeers': 'Transit peers',
     'wakeUps24hHint':
         'How often the tunnel woke the phone today to look at the peers. The '
-        'counter starts over at midnight, and "Save battery" makes the checks '
-        'less frequent.',
+        'counter starts over at midnight.',
     'screenOffPausesHint':
         'How often "Disconnect with the screen off" closed the tunnel since '
         'the counter was last reset.',

@@ -629,6 +629,38 @@ func (m *exitManager) noteWarmup() {
 	m.warmAt.Store(time.Now().UnixNano())
 }
 
+// udpAssociateWarmup is how long a fresh path is given before the first relay
+// is dialled. A datagram that arrives at the moment the tunnel comes up used to
+// open the SOCKS control connection before the multi-hop route to the exit
+// existed: the dial spent its whole budget on the route lookup, the datagram
+// fell back to the direct connection, and the log showed "context deadline
+// exceeded" for an exit that was perfectly healthy a second later.
+const udpAssociateWarmup = 3 * time.Second
+
+// awaitWarmup holds the first relay of a fresh path until the route to the
+// exit has had a moment to build. A live association is returned at once: the
+// path already carried traffic, so there is nothing to wait for.
+func (m *exitManager) awaitWarmup(ctx context.Context) error {
+	m.udpMu.Lock()
+	live := m.udp != nil && m.udp.isAlive()
+	m.udpMu.Unlock()
+	if live {
+		return nil
+	}
+	left := udpAssociateWarmup - time.Since(time.Unix(0, m.warmAt.Load()))
+	if left <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(left)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // warnEarly logs a fallback as a warning, or as a debug line while the path is
 // still warming up after a start or a wake.
 func (m *exitManager) warnEarly(format string, args ...any) {
@@ -725,6 +757,9 @@ func (m *exitManager) dialUDP(ctx context.Context, network, address string) (net
 // none. Only one dial runs at a time: every other caller waits for it instead
 // of opening a second relay.
 func (m *exitManager) udpAssociation(ctx context.Context) (*socksUDPAssociation, error) {
+	if err := m.awaitWarmup(ctx); err != nil {
+		return nil, err
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		m.udpMu.Lock()
 		if m.udpClosed {

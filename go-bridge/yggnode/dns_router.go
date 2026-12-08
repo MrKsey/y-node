@@ -195,10 +195,38 @@ func (r *dnsRouter) resolveYgg(ctx context.Context, query []byte) []byte {
 		return nil
 	}
 	stageCtx, cancel := context.WithTimeout(ctx, dnsStageTimeout)
-	defer cancel()
 	response := raceResolvers(stageCtx, cfg.YggDNS, query, r.queryInner, r.log, "ygg")
+	cancel()
 	// "No such name" is a real answer of the overlay resolvers: the zone simply
 	// has no such record. Only a lookup that got no answer at all is an outage.
+	if dnsUsable(response) || dnsRcode(response) == dnsRcodeNameError {
+		return response
+	}
+	// No answer at all. The cached route to a resolver can outlive the traffic
+	// that kept it fresh: it is not marked broken, the packets written into it
+	// are lost, and the lookup waits out its whole stage. Dropping the routes
+	// to these two destinations and asking again costs one more stage, while
+	// leaving the route in place costs the user a minute of dead names.
+	if ctx.Err() == nil {
+		dropped := false
+		for _, server := range cfg.YggDNS {
+			if r.inner.dropPath(server) {
+				dropped = true
+			}
+		}
+		if dropped {
+			r.log.emit("debug", "dns: %s got no answer, asking again on a fresh route", dnsQuestionLabel(query))
+			retryCtx, retryCancel := context.WithTimeout(ctx, dnsStageTimeout)
+			retry := raceResolvers(retryCtx, cfg.YggDNS, query, r.queryInner, r.log, "ygg")
+			retryCancel()
+			if dnsUsable(retry) || dnsRcode(retry) == dnsRcodeNameError {
+				return retry
+			}
+			if len(retry) > 0 {
+				response = retry
+			}
+		}
+	}
 	if !dnsUsable(response) && dnsRcode(response) != dnsRcodeNameError && r.links != nil {
 		r.log.emit("warn", "dns: no in-network resolver answered %s, links: %s", dnsQuestionLabel(query), r.links())
 	}

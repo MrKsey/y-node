@@ -1126,7 +1126,6 @@ class AppSettings {
     this.mtu = 1280,
     this.splitEnabled = false,
     this.splitApps = const [],
-    this.energySaving = false,
     this.logging = false,
     this.probeTimeoutMs = 8000,
     this.probeBatch = 5,
@@ -1164,7 +1163,6 @@ class AppSettings {
   final int mtu;
   final bool splitEnabled;
   final List<String> splitApps;
-  final bool energySaving;
   final bool logging;
   final int probeTimeoutMs;
   final int probeBatch;
@@ -1287,7 +1285,6 @@ class AppSettings {
     splitApps: ((json['splitApps'] as List<dynamic>?) ?? const [])
         .whereType<String>()
         .toList(),
-    energySaving: (json['energySaving'] as bool?) ?? false,
     logging: (json['logging'] as bool?) ?? false,
     probeTimeoutMs: (json['probeTimeoutMs'] as num?)?.toInt() ?? 8000,
     probeBatch: (json['probeBatch'] as num?)?.toInt() ?? 5,
@@ -1328,7 +1325,6 @@ class AppSettings {
     'mtu': mtu,
     'splitEnabled': splitEnabled,
     'splitApps': splitApps,
-    'energySaving': energySaving,
     'logging': logging,
     'probeTimeoutMs': probeTimeoutMs,
     'probeBatch': probeBatch,
@@ -1363,7 +1359,6 @@ class AppSettings {
     int? mtu,
     bool? splitEnabled,
     List<String>? splitApps,
-    bool? energySaving,
     bool? logging,
     int? probeTimeoutMs,
     int? probeBatch,
@@ -1396,7 +1391,6 @@ class AppSettings {
     mtu: mtu ?? this.mtu,
     splitEnabled: splitEnabled ?? this.splitEnabled,
     splitApps: splitApps ?? this.splitApps,
-    energySaving: energySaving ?? this.energySaving,
     logging: logging ?? this.logging,
     probeTimeoutMs: probeTimeoutMs ?? this.probeTimeoutMs,
     probeBatch: probeBatch ?? this.probeBatch,
