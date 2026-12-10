@@ -66,5 +66,6 @@ key.properties
 # Local working notes for the AI agent: they contain server addresses and
 # operational details and are not published.
 /AI-AGENT-BRIEF.md
+/.koda/
 
 
