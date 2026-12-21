@@ -45,7 +45,7 @@ var yggRange = net.IPNet{IP: net.ParseIP("200::"), Mask: net.CIDRMask(7, 128)}
 const maxPeerURILength = 512
 
 // yggVersion is the Yggdrasil core that this library is built against.
-const yggVersion = "0.5.15"
+const yggVersion = "0.5.16"
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -1253,8 +1253,19 @@ func (n *Node) SetPeers(urisJSON string) error {
 		}
 	}
 
-	if len(errs) > 0 {
-		return errors.New(strings.Join(errs, "; "))
+	// An incoming or ephemeral link is not configured, so the core refuses to
+	// remove it by URI (yggdrasil 0.5.16 reports "peer is not configured").
+	// Such a link is not part of the wanted list anyway: the supervisor and the
+	// exit registration only manage configured peers.
+	real := errs[:0]
+	for _, message := range errs {
+		if strings.Contains(message, "peer is not configured") {
+			continue
+		}
+		real = append(real, message)
+	}
+	if len(real) > 0 {
+		return errors.New(strings.Join(real, "; "))
 	}
 	return nil
 }

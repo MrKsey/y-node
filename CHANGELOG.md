@@ -4,6 +4,17 @@ All notable changes to Y-Node are documented here. The format is based on [Keep 
 
 The release workflow publishes the section of the tag as the GitHub release body, so every release has a short human-readable summary of what changed. Keep each bullet on a single line: GitHub turns every newline in a release body into a hard break, so a wrapped bullet would render as a narrow column instead of using the full width.
 
+## [1.6.2] — 2026-12-21
+
+### Changed
+
+- **The bundled Yggdrasil core is 0.5.16.** The new release fixes routing when several links reach the same peer, restores broken paths and stale coordinates, cuts memory use in packet queues, and fixes races when peers are added and removed quickly; the local fixes of the project (keepalive, peer and path timeouts, route resets and the overlay deadlock fix) are rebased onto it.
+- **A peer counts as connected only after its handshake.** The core now reports a link as up only when the overlay session is established, so the peer counter and latency no longer show a socket that is still dialling; a pinned exit link that goes down is still redialled after a few seconds, and a link that stays up without latency is replaced as before.
+
+### Fixed
+
+- **Removing an incoming or temporary link no longer counts as an error.** The core refuses to remove a peer it does not have configured, and that answer is ignored now instead of failing the whole peer list update.
+
 ## [1.6.1] — 2026-12-08
 
 ### Fixed

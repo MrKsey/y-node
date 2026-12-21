@@ -56,10 +56,11 @@ class PeerSupervisor(
     /** When each peer was first seen down, in elapsed-realtime milliseconds. */
     private val deadSince = HashMap<String, Long>()
 
-    /** When each peer was first seen with its TCP link up but no overlay
-     *  session, in elapsed-realtime milliseconds. The core reports such a link
-     *  as `up` because the socket is open, yet ironwood has already dropped the
-     *  peer and nothing is routed through it: latency stays zero. */
+    /** When each peer was first seen up but without a measured overlay
+     *  latency, in elapsed-realtime milliseconds. Since yggdrasil 0.5.16 `up`
+     *  means the handshake finished, and a link ironwood drops reports
+     *  `up=false`; a link that stays up without latency for ten seconds is
+     *  still a session that carries no router traffic. */
     private val silentSince = HashMap<String, Long>()
 
     /** When each peer was put into the active list. A fresh link needs time to
@@ -372,10 +373,9 @@ class PeerSupervisor(
 
     /**
      * Recreates the given links. Android may freeze the network while the
-     * screen is off, and a TCP link that lost its path stays "up" in the core:
-     * there is no keep-alive and no read deadline, so the node keeps writing
-     * into a dead socket. Recreating the links is the only way back without
-     * tearing the whole tunnel down.
+     * screen is off, and a link that lost its path keeps a stale socket in the
+     * core: the node keeps writing into it although nothing answers. Recreating
+     * the links is the only way back without tearing the whole tunnel down.
      *
      * The core deletes a link from its map only after the goroutine that owns
      * it exits, and an add for a link that is still there answers "already
@@ -786,10 +786,11 @@ class PeerSupervisor(
             }
 
             // 1. Track how long each active peer has been down, and how long a
-            //    peer whose TCP link is still open has had no overlay session.
-            //    The second case is the one that used to look healthy forever:
-            //    the core keeps the socket, ironwood has dropped the peer, and
-            //    every packet written into the link disappears.
+            //    peer that finished its handshake has had no measured overlay
+            //    latency. With yggdrasil 0.5.16 a link ironwood dropped reports
+            //    `up=false` even while the socket stays open, so the down timer
+            //    is the one that catches a dead session; the silent timer stays
+            //    as a guard for a handshake that never carried router traffic.
             for (peer in active) {
                 val state = byUri[peer.uri] ?: byUri[peerKey(peer.uri)]
                 if (state != null && state.up) {
@@ -806,17 +807,20 @@ class PeerSupervisor(
             }
 
             // 1b. A pinned link is never swapped for a pool peer, but its
-            //     session can die under an open socket: the core keeps the link
-            //     "up", the tree keeps sending through it, and every packet is
-            //     lost. The exit link is the one the whole exit hangs on, so it
-            //     is redialled as soon as the silence is long enough to be real
+            //     session can die under an open socket: the tree keeps sending
+            //     through it, and every packet is lost. Yggdrasil 0.5.16 reports
+            //     such a link as down (up is only set after the handshake), so
+            //     both a down link and one that stays up without latency are
+            //     redialled as soon as the condition is long enough to be real
             //     instead of waiting for two failed health polls.
             if (now - lastPinnedRestartAt >= PINNED_RESTART_BACKOFF_MS) {
                 silentPinned = active.firstOrNull { peer ->
                     if (!peer.pinned) return@firstOrNull false
                     val born = addedAt[peer.uri] ?: 0L
                     if (born != 0L && now - born < PINNED_GRACE_MS) return@firstOrNull false
-                    val since = silentSince[peer.uri] ?: return@firstOrNull false
+                    val silent = silentSince[peer.uri]
+                    val down = deadSince[peer.uri]
+                    val since = listOfNotNull(silent, down).minOrNull() ?: return@firstOrNull false
                     now - since >= PINNED_SILENT_MS
                 }
             }
@@ -904,11 +908,19 @@ class PeerSupervisor(
         val pinned = silentPinned
         if (pinned != null) {
             lastPinnedRestartAt = android.os.SystemClock.elapsedRealtime()
+            val silent = synchronized(lock) { silentSince.containsKey(pinned.uri) }
             onLog(
                 "WARN",
-                "the exit link ${pinned.uri} is up but its overlay session is silent, redialling it",
+                if (silent) {
+                    "the exit link ${pinned.uri} is up but its overlay session is silent, redialling it"
+                } else {
+                    "the exit link ${pinned.uri} is down, redialling it"
+                },
             )
-            restartLinks(listOf(pinned), "the overlay session is silent")
+            restartLinks(
+                listOf(pinned),
+                if (silent) "the overlay session is silent" else "the exit link is down",
+            )
         }
     }
 
